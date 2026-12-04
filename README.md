@@ -1,32 +1,210 @@
-# Publicity-Ton
+# Publicity-Ton-Back
 
-API hecha con FastAPI.
+API en **FastAPI + SQLAlchemy + SQLite** para recolectar, limpiar y almacenar de forma privada información de contacto **pública** (solo correos electrónicos y teléfonos) en una **base de datos común** (`contacts_storage.db`).
 
-## Cómo ejecutarlo
+Dos fuentes alimentan la misma base:
+
+1. **Motor interno de scraping con rotación de 10 en 10** (`ScraperOrchestrator`): carga listas de URLs desde la UI y las procesa en lotes de 10 tareas concurrentes por servicio/agente (Gemini, n8n, Dify, Make, Zapier, Coze, Botpress u OpenAI-compatible), con rotación automática ante `429`, `401/403` o fallos repetidos.
+2. **Webhook receptor** `POST /api/webhook/ingest` (cabecera `X-API-Key`) para agentes externos: **n8n, Dify, Make, Zapier, Coze, Botpress y Gemini**.
+
+---
+
+## Puesta en marcha
 
 ```bash
-cd Publicity-Ton
-python -m venv venv
-# Windows:   venv\Scripts\activate
-# Mac/Linux: source venv/bin/activate
+cd Publicity-Ton-Back
+python -m venv .venv
+# Windows:   .venv\Scripts\activate
+# Mac/Linux: source .venv/bin/activate
 pip install -r requirements.txt
-fastapi dev app/main.py
+cp .env.example .env          # opcional: ajusta variables
+fastapi dev app/main.py       # o: uvicorn app.main:app --reload --port 8000
 ```
 
 - API: http://127.0.0.1:8000
 - Documentación interactiva: http://127.0.0.1:8000/docs
+- Las tablas se crean automáticamente al iniciar.
+- Si no defines `WEBHOOK_API_KEY`, se genera una clave y se guarda en `.webhook_api_key` (visible en la pestaña **Webhook** del frontend).
+- Ejecuta **un solo proceso/worker** (el orquestador mantiene el estado del trabajo en memoria).
+
+Pruebas:
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
+---
 
 ## Estructura
 
 ```
-Publicity-Ton/
+Publicity-Ton-Back/
 ├── app/
-│   ├── main.py          # crea la app e incluye los routers
+│   ├── main.py              # App FastAPI, CORS, lifespan (auto-creación de tablas)
+│   ├── config.py            # Variables de entorno y clave del webhook
+│   ├── constants.py         # Orígenes y tipos de servicio (incluye gemini)
+│   ├── database.py          # Engine SQLite (WAL), sesión y migración mínima
+│   ├── models.py            # Tablas contacts y agent_services
+│   ├── security.py          # X-API-Key (webhook) y X-Admin-Key opcional
+│   ├── core/
+│   │   ├── normalizer.py    # Normalización de correos, teléfonos y URLs
+│   │   ├── extractor.py     # BeautifulSoup4 + regex (mailto, tel, wa.me, Cloudflare, ofuscados)
+│   │   ├── fetcher.py       # Descarga httpx (límite de tamaño, robots.txt, bloqueo de redes privadas)
+│   │   ├── providers.py     # Conectores: gemini, openai_compatible, dify, coze, n8n, make, zapier, botpress
+│   │   ├── orchestrator.py  # ScraperOrchestrator: cola + lotes de 10 + rotación/fallback
+│   │   ├── storage.py       # Guardado con deduplicación estricta
+│   │   └── quota.py         # Cuotas diarias (reinicio manual y automático)
 │   ├── routers/
-│   │   └── items.py     # endpoints /items
-│   └── schemas/
-│       └── item.py      # modelos Pydantic
+│   │   ├── items.py         # Endpoints /items originales (se mantienen)
+│   │   ├── meta.py          # /api/health, /api/meta
+│   │   ├── stats.py         # /api/stats
+│   │   ├── contacts.py      # /api/contacts, /api/contacts/export
+│   │   ├── scrape.py        # /api/scrape/start|status|stop
+│   │   ├── webhook.py       # /api/webhook/ingest|info|rotate-key|schema|openapi.json
+│   │   └── services.py      # CRUD /api/services
+│   └── schemas/             # Modelos Pydantic v2
+├── tests/                   # pytest
 ├── requirements.txt
-└── README.md
+├── requirements-dev.txt
+└── .env.example
 ```
-# Publicity-Ton-Back
+
+---
+
+## Base de datos común
+
+### Tabla `contacts`
+
+| Campo | Descripción |
+|---|---|
+| `id` | Clave primaria |
+| `email` | Indexado, normalizado en minúsculas |
+| `phone` | Indexado, formato limpio: `+` opcional + 7–15 dígitos (`+573001234567`) |
+| `source_url` | URL donde se encontró |
+| `service_origin` | `n8n`, `dify`, `make`, `zapier`, `coze`, `botpress`, `gemini`, `custom_agent`, `internal_scraper` |
+| `batch_id` | Lote de origen |
+| `extracted_by` | Solo motor interno: servicio que validó el dato (`gemini`, `n8n`, …, `regex`) |
+| `created_at` | Fecha UTC |
+
+**Deduplicación estricta** (en webhook y motor interno):
+
+- `email` + `phone` → se omite si ya existe esa misma combinación.
+- Solo `email` → se omite si el correo ya existe en cualquier registro.
+- Solo `phone` → se omite si el teléfono ya existe en cualquier registro.
+- Además, un índice único `coalesce(email,'') + coalesce(phone,'')` protege a nivel de SQLite.
+
+Cada ingesta devuelve `saved` (nuevos) e `ignored_duplicates` (omitidos).
+
+### Tabla `agent_services`
+
+`id`, `name`, `service_type` (`n8n`, `dify`, `make`, `zapier`, `coze`, `botpress`, `gemini`, `openai_compatible`), `endpoint_url`, `api_key`, `model_name`, `batch_size` (por defecto **10**), `is_active`, `daily_limit_reached`, `requests_count` y campos operativos (`priority`, `total_requests`, `consecutive_failures`, `last_error`, `last_used_at`, `limit_reached_at`, `quota_date`, `created_at`, `updated_at`).
+
+Las respuestas de la API nunca devuelven la `api_key` completa (solo `api_key_masked`).
+
+---
+
+## Rotación de 10 en 10 (`ScraperOrchestrator`)
+
+1. Se elige el **servicio en turno**: activo, sin `daily_limit_reached`, ordenado por `priority` e `id`.
+2. Se toma un lote de `min(batch_size del trabajo, batch_size del servicio)` URLs (por defecto **10**) y se ejecutan como **10 tareas concurrentes** con `asyncio`.
+3. Cada tarea: descarga el HTML público con `httpx` → limpia `<script>`/`<style>` con `BeautifulSoup4` → pre-extrae correos y teléfonos con `regex` → envía al servicio el texto recortado (cabecera, pie y fragmentos alrededor de candidatos) pidiendo JSON estricto `{"contacts": [{"email": "...", "phone": "..."}]}`.
+4. Los datos devueltos por la IA se **verifican contra el contenido de la página** (se descartan alucinaciones) y se guardan con `service_origin = "internal_scraper"` y `extracted_by = <tipo de servicio>`.
+5. Si el servicio responde **429**, **401/403**, **402** o errores de cuota, o acumula `MAX_SERVICE_FAILURES` fallos seguidos, se marca `daily_limit_reached = True` y las URLs no terminadas del lote **vuelven al frente de la cola** para el **siguiente servicio disponible**. Ninguna URL se pierde.
+6. Modos de turno: `round_robin` (cada lote pasa al siguiente servicio) o `sticky` (el mismo servicio hasta agotarse).
+7. Si no quedan servicios: continúa con el extractor regex interno (`fallback_to_regex=true`) o se detiene conservando la cola (`status = "exhausted"`).
+8. Las cuotas se reinician manualmente (`/reset-limit`) o automáticamente al cambiar el día (`AUTO_RESET_DAILY_LIMITS`, zona `QUOTA_RESET_TIMEZONE`).
+9. Optimización: las páginas sin ningún candidato no consumen cuota de IA (`SKIP_AI_WITHOUT_CANDIDATES`).
+
+### Configuración por tipo de servicio
+
+| Tipo | `endpoint_url` | `api_key` | `model_name` | Respuesta esperada |
+|---|---|---|---|---|
+| `gemini` | Opcional (por defecto `https://generativelanguage.googleapis.com/v1beta`) | API key de Google AI Studio | Modelo (por defecto `gemini-flash-lite-latest`) | `generateContent` con `responseMimeType: application/json` |
+| `openai_compatible` | Base `/v1` (OpenAI, OpenRouter, Groq, Ollama, LM Studio…) | Bearer | Obligatorio | `/chat/completions` con `response_format: json_object` |
+| `dify` | `https://api.dify.ai/v1` (chat), `…/workflows/run` o `…/completion-messages` | API key de la app | – | Texto/outputs con `{"contacts": [...]}` |
+| `coze` | `https://api.coze.com/v1/workflow/run` (o `…/v3/chat`) | Token PAT | `workflow_id` (o `bot_id`) | `data` con `{"contacts": [...]}` |
+| `n8n`, `make`, `zapier`, `botpress` | URL del webhook del flujo | Opcional (se envía como `Authorization: Bearer` y `X-API-Key`) | Opcional | Síncrona `{"contacts": [...]}` **o** 2xx sin contactos = tarea **delegada** (el flujo devuelve los contactos a `/api/webhook/ingest`) |
+
+Cuerpo que reciben los webhooks (n8n/Make/Zapier/Botpress):
+
+```json
+{
+  "task_id": "a1b2c3", "test": false, "job_id": "3adc0a9d02f9", "batch_id": "3adc0a9d02f9-b0001",
+  "url": "https://empresa.com/contacto", "title": "Contacto", "content": "texto limpio…",
+  "candidates": {"emails": ["ventas@empresa.com"], "phones": ["+573001234567"]},
+  "instructions": "…", "response_format": {"contacts": [{"email": "…", "phone": "…"}]},
+  "callback": {"url": "https://…/api/webhook/ingest", "header": "X-API-Key", "service_origin": "n8n", "batch_id": "…", "source_url": "…"}
+}
+```
+
+---
+
+## Endpoints
+
+| Método | Ruta | Descripción |
+|---|---|---|
+| GET | `/api/health` | Estado del servidor y de la base de datos |
+| GET | `/api/meta` | Catálogos (orígenes, tipos, valores por defecto) |
+| GET | `/api/stats` | Total de contactos, correos únicos, teléfonos únicos, servicios y desglose por `service_origin` (incluye `gemini`) y por extractor |
+| GET | `/api/contacts` | Paginación (`page`, `page_size`), búsqueda `q` (correo/teléfono/URL), filtros `service_origin`, `batch_id`, `has`, orden `sort`/`order` |
+| GET | `/api/contacts/export?format=csv\|json` | Descarga directa con los mismos filtros |
+| DELETE | `/api/contacts/{id}` | Elimina un contacto |
+| POST | `/api/scrape/start` | `{"urls": [...] \| "texto", "batch_size": 10, "use_ai": true, "fallback_to_regex": true, "respect_robots_txt": null, "rotation_mode": "round_robin", "service_ids": null}` |
+| GET | `/api/scrape/status` | Pendientes, procesadas, servicio activo, lote en curso (con estado por URL), rotaciones, uso por servicio y eventos |
+| POST | `/api/scrape/stop` | Detiene al terminar el lote en curso |
+| GET | `/api/scrape/pending` | URLs que quedaron en la cola (para reanudar) |
+| POST | `/api/webhook/ingest` | Recepción autenticada con `X-API-Key` |
+| GET | `/api/webhook/info` | URL, cabecera, clave y ejemplos para el panel |
+| POST | `/api/webhook/rotate-key` | Regenera la clave (si no viene de `WEBHOOK_API_KEY`) |
+| GET | `/api/webhook/schema` | JSON Schema del payload (público) |
+| GET | `/api/webhook/openapi.json` | OpenAPI del webhook para importarlo como herramienta/acción (Dify, Coze, Vertex AI, GPTs…) |
+| GET | `/api/services` | Lista en orden de turno |
+| POST | `/api/services` | Crear |
+| GET/PUT | `/api/services/{id}` | Ver / editar (parcial; `api_key` vacía = borrar, omitida = conservar) |
+| PATCH | `/api/services/{id}/toggle` | Activar/desactivar (`{"is_active": bool}` opcional) |
+| POST | `/api/services/{id}/reset-limit` | Reiniciar cuota diaria |
+| POST | `/api/services/reset-all` | Reiniciar cuota de todos |
+| POST | `/api/services/{id}/test` | Prueba de conexión con una página de ejemplo |
+| DELETE | `/api/services/{id}` | Eliminar |
+| * | `/items` | Endpoints originales del proyecto |
+
+Si defines `ADMIN_API_KEY`, todas las rutas `/api/*` excepto `health`, `meta`, `webhook/ingest`, `webhook/schema` y `webhook/openapi.json` exigen `X-Admin-Key` (o `Authorization: Bearer`).
+
+---
+
+## Webhook para agentes externos
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/webhook/ingest \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: TU_CLAVE" \
+  -d '{
+    "service_origin": "gemini",
+    "batch_id": "lote-001",
+    "source_url": "https://empresa.com/contacto",
+    "contacts": [
+      {"email": "ventas@empresa.com", "phone": "+57 300 123 4567"},
+      {"email": "soporte@empresa.com"}
+    ]
+  }'
+```
+
+Respuesta:
+
+```json
+{"status": "ok", "service_origin": "gemini", "batch_id": "lote-001", "received": 2, "valid": 2, "invalid": 0, "saved": 2, "ignored_duplicates": 0, "dry_run": false}
+```
+
+Formatos aceptados (pensados para flujos no-code y salidas de LLM):
+
+- `{"contacts": [...]}` · lista directa `[...]` · `{"contacts": "<json en texto>"}` · `{"emails": [...], "phones": [...]}` · un único `{"email": "...", "phone": "..."}`.
+- Alias de campos: `correo`, `mail`, `telefono`, `tel`, `phone_number`, `celular`, `url`, `website`…
+- `service_origin` también por query `?service_origin=n8n` o cabecera `X-Service-Origin`. Valores desconocidos → `custom_agent`.
+- `"dry_run": true` valida y cuenta duplicados sin guardar.
+
+---
+
+## Uso responsable
+
+El sistema está pensado para almacenamiento privado de datos de contacto publicados abiertamente (sin envío masivo ni distribución). Por defecto respeta `robots.txt`, se identifica con un User-Agent propio, bloquea redes privadas y solo guarda correos y teléfonos. Verifica que el uso que hagas de los datos cumpla la normativa de protección de datos aplicable en tu país y los términos de los sitios consultados.

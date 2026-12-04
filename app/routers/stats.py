@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends
+from sqlalchemy import and_, func, select
+from sqlalchemy.orm import Session
+
+from app.constants import EXTRACTORS, INTERNAL_ORIGIN, SERVICE_ORIGINS
+from app.database import get_db
+from app.models import AgentService, Contact
+from app.schemas.contact import StatsOut
+from app.security import require_admin
+
+router = APIRouter(prefix="/api", tags=["stats"], dependencies=[Depends(require_admin)])
+
+
+@router.get("/stats", response_model=StatsOut, summary="Métricas de la base de datos común")
+def get_stats(db: Session = Depends(get_db)) -> StatsOut:
+    total = db.scalar(select(func.count(Contact.id))) or 0
+    unique_emails = db.scalar(select(func.count(func.distinct(Contact.email)))) or 0
+    unique_phones = db.scalar(select(func.count(func.distinct(Contact.phone)))) or 0
+    with_email = db.scalar(select(func.count(Contact.id)).where(Contact.email.is_not(None))) or 0
+    with_phone = db.scalar(select(func.count(Contact.id)).where(Contact.phone.is_not(None))) or 0
+    with_both = db.scalar(
+        select(func.count(Contact.id)).where(and_(Contact.email.is_not(None), Contact.phone.is_not(None)))
+    ) or 0
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    last_24h = db.scalar(select(func.count(Contact.id)).where(Contact.created_at >= since)) or 0
+    last_contact_at = db.scalar(select(func.max(Contact.created_at)))
+    if isinstance(last_contact_at, str):  # SQLite puede devolver texto en agregados
+        last_contact_at = datetime.fromisoformat(last_contact_at).replace(tzinfo=timezone.utc)
+    elif isinstance(last_contact_at, datetime) and last_contact_at.tzinfo is None:
+        last_contact_at = last_contact_at.replace(tzinfo=timezone.utc)
+
+    by_origin = {origin: 0 for origin in SERVICE_ORIGINS}
+    for origin, count in db.execute(
+        select(Contact.service_origin, func.count(Contact.id)).group_by(Contact.service_origin)
+    ).all():
+        by_origin[origin] = count
+
+    by_extractor = {extractor: 0 for extractor in EXTRACTORS}
+    for extractor, count in db.execute(
+        select(Contact.extracted_by, func.count(Contact.id))
+        .where(Contact.service_origin == INTERNAL_ORIGIN, Contact.extracted_by.is_not(None))
+        .group_by(Contact.extracted_by)
+    ).all():
+        by_extractor[extractor] = count
+
+    total_services = db.scalar(select(func.count(AgentService.id))) or 0
+    active_services = db.scalar(select(func.count(AgentService.id)).where(AgentService.is_active.is_(True))) or 0
+    exhausted_services = db.scalar(
+        select(func.count(AgentService.id)).where(
+            AgentService.is_active.is_(True), AgentService.daily_limit_reached.is_(True)
+        )
+    ) or 0
+
+    return StatsOut(
+        total_contacts=total,
+        unique_emails=unique_emails,
+        unique_phones=unique_phones,
+        contacts_with_email=with_email,
+        contacts_with_phone=with_phone,
+        contacts_with_both=with_both,
+        last_24h_contacts=last_24h,
+        last_contact_at=last_contact_at,
+        active_services=active_services,
+        available_services=max(0, active_services - exhausted_services),
+        total_services=total_services,
+        exhausted_services=exhausted_services,
+        by_origin=by_origin,
+        by_extractor=by_extractor,
+    )

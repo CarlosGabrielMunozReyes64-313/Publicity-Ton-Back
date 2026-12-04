@@ -1,0 +1,270 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.core.providers import (
+    ExtractionTask,
+    ProviderError,
+    ServiceExhaustedError,
+    ServiceSnapshot,
+    build_ai_client,
+    gemini_url,
+    run_provider,
+)
+from app.core.quota import refresh_daily_limits, reset_service_quota, today_key
+from app.database import get_db
+from app.models import AgentService, utcnow
+from app.schemas.service import (
+    BulkResetResult,
+    ServiceCreate,
+    ServiceOut,
+    ServiceTestResult,
+    ServiceToggle,
+    ServiceUpdate,
+)
+from app.security import mask_secret, require_admin
+
+router = APIRouter(prefix="/api/services", tags=["services"], dependencies=[Depends(require_admin)])
+
+_WEBHOOK_TYPES = {"n8n", "make", "zapier", "botpress"}
+
+
+def _snapshot(svc: AgentService) -> ServiceSnapshot:
+    return ServiceSnapshot(
+        id=svc.id, name=svc.name, service_type=svc.service_type, endpoint_url=svc.endpoint_url,
+        api_key=svc.api_key, model_name=svc.model_name, batch_size=svc.batch_size, priority=svc.priority,
+    )
+
+
+def _effective_endpoint(svc: AgentService) -> str | None:
+    if svc.service_type == "gemini":
+        return gemini_url(_snapshot(svc))
+    if svc.service_type == "dify":
+        base = (svc.endpoint_url or settings.dify_default_url).rstrip("/")
+        if base.endswith(("/workflows/run", "/completion-messages", "/chat-messages")):
+            return base
+        return base + "/chat-messages"
+    if svc.service_type == "coze":
+        return svc.endpoint_url or settings.coze_default_url
+    if svc.service_type == "openai_compatible" and svc.endpoint_url:
+        base = svc.endpoint_url.rstrip("/")
+        return base if base.endswith("/chat/completions") else base + "/chat/completions"
+    return svc.endpoint_url
+
+
+def to_out(svc: AgentService) -> ServiceOut:
+    if not svc.is_active:
+        state = "inactive"
+    elif svc.daily_limit_reached:
+        state = "exhausted"
+    else:
+        state = "active"
+    return ServiceOut(
+        id=svc.id,
+        name=svc.name,
+        service_type=svc.service_type,  # type: ignore[arg-type]
+        endpoint_url=svc.endpoint_url,
+        effective_endpoint=_effective_endpoint(svc),
+        model_name=svc.model_name,
+        batch_size=svc.batch_size,
+        is_active=svc.is_active,
+        daily_limit_reached=svc.daily_limit_reached,
+        requests_count=svc.requests_count,
+        total_requests=svc.total_requests,
+        priority=svc.priority,
+        consecutive_failures=svc.consecutive_failures,
+        last_error=svc.last_error,
+        last_used_at=svc.last_used_at,
+        limit_reached_at=svc.limit_reached_at,
+        created_at=svc.created_at,
+        updated_at=svc.updated_at,
+        has_api_key=bool(svc.api_key),
+        api_key_masked=mask_secret(svc.api_key),
+        status=state,  # type: ignore[arg-type]
+    )
+
+
+def _validate(service_type: str, endpoint_url: str | None, api_key: str | None, model_name: str | None) -> None:
+    errors: list[str] = []
+    if endpoint_url and not endpoint_url.lower().startswith(("http://", "https://")):
+        errors.append("endpoint_url debe comenzar por http:// o https://")
+    if service_type == "gemini" and not api_key:
+        errors.append("Gemini requiere api_key (Google AI Studio)")
+    if service_type == "openai_compatible":
+        if not endpoint_url:
+            errors.append("openai_compatible requiere endpoint_url (ej. https://api.openai.com/v1)")
+        if not model_name:
+            errors.append("openai_compatible requiere model_name")
+    if service_type == "dify" and not api_key:
+        errors.append("Dify requiere la API key de la app")
+    if service_type == "coze":
+        if not api_key:
+            errors.append("Coze requiere un token de acceso personal (PAT)")
+        if not model_name:
+            errors.append("Coze requiere workflow_id (o bot_id si usas /v3/chat) en model_name")
+    if service_type in _WEBHOOK_TYPES and not endpoint_url:
+        errors.append(f"{service_type} requiere endpoint_url (URL del webhook del flujo)")
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
+
+
+def _apply_defaults(svc: AgentService) -> None:
+    if svc.service_type == "gemini" and not svc.model_name:
+        svc.model_name = settings.gemini_default_model
+
+
+def _get_or_404(db: Session, service_id: int) -> AgentService:
+    svc = db.get(AgentService, service_id)
+    if svc is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Servicio no encontrado")
+    return svc
+
+
+@router.get("", response_model=list[ServiceOut], summary="Lista servicios en orden de turno")
+def list_services(db: Session = Depends(get_db)) -> list[ServiceOut]:
+    refresh_daily_limits(db)
+    rows = db.execute(select(AgentService).order_by(AgentService.priority, AgentService.id)).scalars().all()
+    return [to_out(r) for r in rows]
+
+
+@router.post("", response_model=ServiceOut, status_code=status.HTTP_201_CREATED, summary="Crea un servicio")
+def create_service(body: ServiceCreate, db: Session = Depends(get_db)) -> ServiceOut:
+    _validate(body.service_type, body.endpoint_url, body.api_key, body.model_name)
+    svc = AgentService(
+        name=body.name,
+        service_type=body.service_type,
+        endpoint_url=body.endpoint_url,
+        api_key=body.api_key,
+        model_name=body.model_name,
+        batch_size=body.batch_size,
+        is_active=body.is_active,
+        priority=body.priority,
+        quota_date=today_key(),
+    )
+    _apply_defaults(svc)
+    db.add(svc)
+    db.commit()
+    db.refresh(svc)
+    return to_out(svc)
+
+
+@router.post("/reset-all", response_model=BulkResetResult, summary="Reinicia la cuota diaria de todos")
+def reset_all(db: Session = Depends(get_db)) -> BulkResetResult:
+    rows = db.execute(select(AgentService)).scalars().all()
+    for svc in rows:
+        reset_service_quota(svc)
+    db.commit()
+    return BulkResetResult(reset=len(rows))
+
+
+@router.get("/{service_id}", response_model=ServiceOut)
+def get_service(service_id: int, db: Session = Depends(get_db)) -> ServiceOut:
+    return to_out(_get_or_404(db, service_id))
+
+
+@router.put("/{service_id}", response_model=ServiceOut, summary="Edita un servicio (parcial)")
+@router.patch("/{service_id}", response_model=ServiceOut, include_in_schema=False)
+def update_service(service_id: int, body: ServiceUpdate, db: Session = Depends(get_db)) -> ServiceOut:
+    svc = _get_or_404(db, service_id)
+    data = body.model_dump(exclude_unset=True)
+    if "api_key" in data:
+        key = data.pop("api_key")
+        if key is not None:
+            svc.api_key = key.strip() or None
+    for field in ("endpoint_url", "model_name"):
+        if field in data:
+            value = data.pop(field)
+            setattr(svc, field, (value or "").strip() or None)
+    if "name" in data and data["name"] is not None:
+        data["name"] = data["name"].strip()
+    for field, value in data.items():
+        if value is not None:
+            setattr(svc, field, value)
+    _validate(svc.service_type, svc.endpoint_url, svc.api_key, svc.model_name)
+    _apply_defaults(svc)
+    db.commit()
+    db.refresh(svc)
+    return to_out(svc)
+
+
+@router.patch("/{service_id}/toggle", response_model=ServiceOut, summary="Activa o desactiva un servicio")
+def toggle_service(service_id: int, body: ServiceToggle | None = None, db: Session = Depends(get_db)) -> ServiceOut:
+    svc = _get_or_404(db, service_id)
+    svc.is_active = (not svc.is_active) if body is None or body.is_active is None else body.is_active
+    db.commit()
+    db.refresh(svc)
+    return to_out(svc)
+
+
+@router.post("/{service_id}/reset-limit", response_model=ServiceOut, summary="Reinicia la cuota diaria")
+def reset_limit(service_id: int, db: Session = Depends(get_db)) -> ServiceOut:
+    svc = _get_or_404(db, service_id)
+    reset_service_quota(svc)
+    db.commit()
+    db.refresh(svc)
+    return to_out(svc)
+
+
+@router.post("/{service_id}/test", response_model=ServiceTestResult, summary="Prueba la conexión del servicio")
+async def test_service(service_id: int, db: Session = Depends(get_db)) -> ServiceTestResult:
+    svc = _get_or_404(db, service_id)
+    snapshot = _snapshot(svc)
+    task = ExtractionTask(
+        url="https://publicity-ton.local/prueba",
+        title="Página de prueba Publicity-Ton",
+        content=(
+            "Empresa Demo S.A.S. · Contáctanos: ventas@empresa-demo.com · Tel. +57 300 123 4567 · "
+            "Soporte técnico: soporte@empresa-demo.com · Publicado el 2024-05-12 · Precio $1.250.000"
+        ),
+        candidate_emails=["ventas@empresa-demo.com", "soporte@empresa-demo.com"],
+        candidate_phones=["+573001234567"],
+        job_id="test",
+        batch_id="test",
+        task_id="test",
+        is_test=True,
+    )
+    async with build_ai_client() as client:
+        try:
+            result = await run_provider(client, snapshot, task)
+            outcome = ServiceTestResult(
+                ok=True,
+                service_id=svc.id,
+                service_type=svc.service_type,  # type: ignore[arg-type]
+                status="delegated" if result.delegated else "ok",
+                message=(
+                    "Webhook aceptado: el flujo devolverá los contactos de forma asíncrona"
+                    if result.delegated
+                    else f"Conexión correcta: {len(result.contacts)} contactos devueltos"
+                ),
+                latency_ms=result.latency_ms,
+                contacts=result.contacts[:20],
+                raw_preview=result.raw_preview,
+            )
+        except ServiceExhaustedError as exc:
+            outcome = ServiceTestResult(
+                ok=False, service_id=svc.id, service_type=svc.service_type,  # type: ignore[arg-type]
+                status="exhausted", message=str(exc)[:500], latency_ms=0, contacts=[],
+            )
+        except ProviderError as exc:
+            outcome = ServiceTestResult(
+                ok=False, service_id=svc.id, service_type=svc.service_type,  # type: ignore[arg-type]
+                status="error", message=str(exc)[:500], latency_ms=0, contacts=[],
+            )
+    svc.requests_count += 1
+    svc.total_requests += 1
+    svc.last_used_at = utcnow()
+    if not outcome.ok:
+        svc.last_error = outcome.message
+    db.commit()
+    return outcome
+
+
+@router.delete("/{service_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Elimina un servicio")
+def delete_service(service_id: int, db: Session = Depends(get_db)) -> Response:
+    svc = _get_or_404(db, service_id)
+    db.delete(svc)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

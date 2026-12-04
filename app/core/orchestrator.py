@@ -1,0 +1,589 @@
+"""ScraperOrchestrator: cola de URLs + rotación de 10 en 10 por servicio con fallback automático.
+
+Flujo por lote:
+1. Se elige el servicio en turno (activo, sin límite diario alcanzado, ordenado por prioridad e id).
+2. Se toman N URLs de la cola (N = min(batch_size del trabajo, batch_size del servicio); por defecto 10)
+   y se procesan como N tareas concurrentes con asyncio.
+3. Cada tarea descarga el HTML público (httpx), lo limpia (BeautifulSoup4), pre-extrae con regex y
+   solicita al servicio la extracción/validación en JSON estricto {"contacts": [...]}.
+4. Si el servicio responde 429 / 401 / 403 (o falla repetidamente) se marca como agotado
+   (`daily_limit_reached = True`) y las URLs pendientes del lote vuelven al frente de la cola para el
+   siguiente servicio disponible: no se pierde ninguna URL.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from sqlalchemy import or_, select, update
+
+from app.config import settings
+from app.constants import INTERNAL_ORIGIN, REGEX_EXTRACTOR
+from app.core.extractor import PageData, build_ai_context
+from app.core.fetcher import PageFetcher, build_fetch_client
+from app.core.normalizer import NormalizedContact, normalize_contact_dicts, split_url_text
+from app.core.providers import (
+    ExtractionTask,
+    ProviderError,
+    ServiceExhaustedError,
+    ServiceSnapshot,
+    build_ai_client,
+    run_provider,
+)
+from app.core.quota import refresh_daily_limits, today_key
+from app.core.storage import save_contacts
+from app.database import SessionLocal
+from app.models import AgentService
+
+_COUNTER_LOCK = threading.Lock()
+
+REGEX_SERVICE = ServiceSnapshot(
+    id=0, name="Extractor regex interno", service_type=REGEX_EXTRACTOR,
+    endpoint_url=None, api_key=None, model_name=None, batch_size=10,
+)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _ref(service: ServiceSnapshot | None) -> dict[str, Any] | None:
+    if service is None:
+        return None
+    return {
+        "id": service.id or None,
+        "name": service.name,
+        "service_type": service.service_type,
+        "model_name": service.model_name,
+    }
+
+
+class JobAlreadyRunningError(RuntimeError):
+    pass
+
+
+@dataclass
+class UrlItem:
+    url: str
+    attempts: int = 0
+
+
+@dataclass
+class BatchItemState:
+    url: str
+    state: str = "queued"
+    found: int = 0
+    saved: int = 0
+    duplicates: int = 0
+    error: str | None = None
+
+
+@dataclass
+class UrlOutcome:
+    kind: Literal["done", "failed", "delegated", "requeue_front", "requeue_back"]
+    item: UrlItem
+
+
+@dataclass
+class JobState:
+    job_id: str
+    batch_size: int
+    use_ai: bool
+    fallback_to_regex: bool
+    respect_robots_txt: bool
+    rotation_mode: str
+    service_ids: list[int] | None
+    queue: deque[UrlItem]
+    total: int
+    status: str = "running"
+    message: str | None = None
+    started_at: datetime = field(default_factory=_now)
+    finished_at: datetime | None = None
+    processed: int = 0
+    failed: int = 0
+    delegated: int = 0
+    contacts_found: int = 0
+    saved: int = 0
+    ignored_duplicates: int = 0
+    batch_number: int = 0
+    current_service: ServiceSnapshot | None = None
+    current_batch: dict[str, Any] | None = None
+    batch_items: dict[str, BatchItemState] = field(default_factory=dict)
+    last_service_key: tuple[int, int] | None = None
+    last_service: ServiceSnapshot | None = None
+    auto_rotated_from: int | None = None
+    rotations_count: int = 0
+    turn_changes: int = 0
+    rotations: deque = field(default_factory=lambda: deque(maxlen=100))
+    usage: dict[int, dict[str, Any]] = field(default_factory=dict)
+    recent_results: deque = field(default_factory=lambda: deque(maxlen=50))
+    events: deque = field(default_factory=lambda: deque(maxlen=200))
+    page_cache: dict[str, PageData] = field(default_factory=dict)
+
+    def log(self, message: str, level: str = "info") -> None:
+        self.events.append({"at": _now(), "level": level, "message": message})
+
+
+class ScraperOrchestrator:
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._task: asyncio.Task | None = None
+        self._job: JobState | None = None
+        self._stop_event = asyncio.Event()
+
+    # ------------------------------------------------------------------ API
+    @property
+    def is_running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    async def start(
+        self,
+        urls: list[str] | str,
+        *,
+        batch_size: int = 10,
+        use_ai: bool = True,
+        fallback_to_regex: bool = True,
+        respect_robots_txt: bool | None = None,
+        rotation_mode: str = "round_robin",
+        service_ids: list[int] | None = None,
+    ) -> tuple[int, int]:
+        async with self._lock:
+            if self.is_running:
+                raise JobAlreadyRunningError("Ya hay un trabajo de scraping en ejecución")
+            raw_count = len(urls) if isinstance(urls, list) else len([u for u in urls.split() if u.strip()])
+            normalized = split_url_text(urls)
+            if not normalized:
+                raise ValueError("No se recibió ninguna URL válida (http/https)")
+            if len(normalized) > settings.max_urls_per_job:
+                raise ValueError(f"Máximo {settings.max_urls_per_job} URLs por trabajo")
+            job = JobState(
+                job_id=uuid.uuid4().hex[:12],
+                batch_size=max(1, min(batch_size, settings.max_batch_size)),
+                use_ai=use_ai,
+                fallback_to_regex=fallback_to_regex,
+                respect_robots_txt=settings.respect_robots_txt if respect_robots_txt is None else respect_robots_txt,
+                rotation_mode=rotation_mode,
+                service_ids=service_ids or None,
+                queue=deque(UrlItem(url=u) for u in normalized),
+                total=len(normalized),
+            )
+            job.log(f"Trabajo {job.job_id} iniciado con {job.total} URLs (lotes de {job.batch_size})", "info")
+            self._job = job
+            self._stop_event = asyncio.Event()
+            self._task = asyncio.create_task(self._run(job), name=f"scrape-{job.job_id}")
+            return len(normalized), max(0, raw_count - len(normalized))
+
+    async def stop(self) -> bool:
+        if not self.is_running or self._job is None:
+            return False
+        self._stop_event.set()
+        self._job.status = "stopping"
+        self._job.log("Detención solicitada: se termina el lote en curso", "warning")
+        return True
+
+    async def shutdown(self) -> None:
+        if self.is_running:
+            self._stop_event.set()
+            assert self._task is not None
+            try:
+                await asyncio.wait_for(asyncio.shield(self._task), timeout=10)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                self._task.cancel()
+
+    # --------------------------------------------------------------- estado
+    def status(self) -> dict[str, Any]:
+        job = self._job
+        if job is None:
+            return {
+                "job_id": None, "status": "idle", "message": None, "is_running": False,
+                "started_at": None, "finished_at": None, "elapsed_seconds": 0.0, "settings": None,
+                "total": 0, "pending": 0, "in_progress": 0, "processed": 0, "failed": 0, "delegated": 0,
+                "progress": 0.0, "contacts_found": 0, "saved": 0, "ignored_duplicates": 0, "batch_number": 0,
+                "current_service": None, "current_batch": None, "rotations_count": 0, "turn_changes": 0,
+                "rotations": [], "service_usage": [], "recent_results": [], "events": [], "pending_preview": [],
+            }
+        finished = job.processed + job.failed + job.delegated
+        in_progress = sum(1 for s in job.batch_items.values() if s.state in ("queued", "fetching", "extracting"))
+        end = job.finished_at or _now()
+        current_batch = None
+        if job.current_batch is not None:
+            current_batch = {
+                **job.current_batch,
+                "items": [vars(s).copy() for s in job.batch_items.values()],
+            }
+        return {
+            "job_id": job.job_id,
+            "status": job.status,
+            "message": job.message,
+            "is_running": self.is_running,
+            "started_at": job.started_at,
+            "finished_at": job.finished_at,
+            "elapsed_seconds": round((end - job.started_at).total_seconds(), 1),
+            "settings": {
+                "batch_size": job.batch_size,
+                "use_ai": job.use_ai,
+                "fallback_to_regex": job.fallback_to_regex,
+                "respect_robots_txt": job.respect_robots_txt,
+                "rotation_mode": job.rotation_mode,
+                "service_ids": job.service_ids,
+            },
+            "total": job.total,
+            "pending": max(0, job.total - finished),
+            "in_progress": in_progress if self.is_running else 0,
+            "processed": job.processed,
+            "failed": job.failed,
+            "delegated": job.delegated,
+            "progress": round(100.0 * finished / job.total, 1) if job.total else 0.0,
+            "contacts_found": job.contacts_found,
+            "saved": job.saved,
+            "ignored_duplicates": job.ignored_duplicates,
+            "batch_number": job.batch_number,
+            "current_service": _ref(job.current_service) if self.is_running else None,
+            "current_batch": current_batch if self.is_running else None,
+            "rotations_count": job.rotations_count,
+            "turn_changes": job.turn_changes,
+            "rotations": list(reversed(job.rotations)),
+            "service_usage": list(job.usage.values()),
+            "recent_results": list(reversed(job.recent_results)),
+            "events": list(reversed(job.events)),
+            "pending_preview": [item.url for item in list(job.queue)[:15]],
+        }
+
+    def pending_urls(self) -> dict[str, Any]:
+        job = self._job
+        if job is None:
+            return {"job_id": None, "urls": []}
+        return {"job_id": job.job_id, "urls": [item.url for item in job.queue]}
+
+    # ---------------------------------------------------------- servicios DB
+    def _pick_service(self, job: JobState) -> ServiceSnapshot | None:
+        with SessionLocal() as db:
+            refresh_daily_limits(db)
+            stmt = select(AgentService).where(
+                AgentService.is_active.is_(True), AgentService.daily_limit_reached.is_(False)
+            )
+            if job.service_ids:
+                stmt = stmt.where(AgentService.id.in_(job.service_ids))
+            rows = db.execute(stmt.order_by(AgentService.priority, AgentService.id)).scalars().all()
+            if not rows:
+                return None
+            chosen = rows[0]
+            if job.last_service_key is not None:
+                if job.rotation_mode == "sticky":
+                    same = [r for r in rows if (r.priority, r.id) == job.last_service_key]
+                    if same:
+                        chosen = same[0]
+                    else:
+                        after = [r for r in rows if (r.priority, r.id) > job.last_service_key]
+                        chosen = after[0] if after else rows[0]
+                else:
+                    after = [r for r in rows if (r.priority, r.id) > job.last_service_key]
+                    chosen = after[0] if after else rows[0]
+            return ServiceSnapshot(
+                id=chosen.id, name=chosen.name, service_type=chosen.service_type,
+                endpoint_url=chosen.endpoint_url, api_key=chosen.api_key, model_name=chosen.model_name,
+                batch_size=chosen.batch_size or settings.default_batch_size, priority=chosen.priority,
+            )
+
+    @staticmethod
+    def _record_call(service_id: int, *, success: bool, error: str | None = None) -> int:
+        """Actualiza contadores del servicio de forma atómica. Devuelve los fallos consecutivos."""
+        with _COUNTER_LOCK, SessionLocal() as db:
+            today = today_key()
+            db.execute(
+                update(AgentService)
+                .where(AgentService.id == service_id, or_(AgentService.quota_date.is_(None), AgentService.quota_date != today))
+                .values(quota_date=today, requests_count=0)
+            )
+            values: dict[str, Any] = {
+                "requests_count": AgentService.requests_count + 1,
+                "total_requests": AgentService.total_requests + 1,
+                "last_used_at": _now(),
+            }
+            if success:
+                values["consecutive_failures"] = 0
+            else:
+                values["consecutive_failures"] = AgentService.consecutive_failures + 1
+                values["last_error"] = (error or "")[:1000]
+            db.execute(update(AgentService).where(AgentService.id == service_id).values(**values))
+            db.commit()
+            failures = db.scalar(select(AgentService.consecutive_failures).where(AgentService.id == service_id))
+            return int(failures or 0)
+
+    @staticmethod
+    def _mark_exhausted(service_id: int, reason: str) -> None:
+        with SessionLocal() as db:
+            svc = db.get(AgentService, service_id)
+            if svc is None:
+                return
+            svc.daily_limit_reached = True
+            svc.limit_reached_at = _now()
+            svc.last_error = reason[:1000]
+            db.commit()
+
+    # ------------------------------------------------------------ ejecución
+    async def _run(self, job: JobState) -> None:
+        fetch_client = build_fetch_client()
+        ai_client = build_ai_client()
+        fetcher = PageFetcher(fetch_client, respect_robots=job.respect_robots_txt)
+        regex_notice_sent = False
+        try:
+            while job.queue and not self._stop_event.is_set():
+                service: ServiceSnapshot | None = None
+                if job.use_ai:
+                    service = await asyncio.to_thread(self._pick_service, job)
+                    if service is None:
+                        if not job.fallback_to_regex:
+                            job.status = "exhausted"
+                            job.message = "No hay servicios activos disponibles (todos agotados o inactivos)."
+                            job.log(job.message + " URLs pendientes conservadas en la cola.", "error")
+                            break
+                        if not regex_notice_sent:
+                            job.log("Sin servicios disponibles: se continúa con el extractor regex interno", "warning")
+                            regex_notice_sent = True
+                active = service or REGEX_SERVICE
+
+                # Registro de cambios de turno (las rotaciones automáticas ya quedaron registradas)
+                if (
+                    job.last_service is not None
+                    and job.last_service.id != active.id
+                    and job.last_service.id != job.auto_rotated_from
+                ):
+                    job.turn_changes += 1
+                    job.rotations.append({
+                        "at": _now(), "batch_number": job.batch_number + 1, "kind": "turn",
+                        "from_service": _ref(job.last_service), "to_service": _ref(active),
+                        "reason": "Turno rotativo" if job.rotation_mode == "round_robin" else "Cambio de servicio",
+                    })
+
+                size = min(job.batch_size, active.batch_size or job.batch_size)
+                items = [job.queue.popleft() for _ in range(min(size, len(job.queue)))]
+                job.batch_number += 1
+                batch_id = f"{job.job_id}-b{job.batch_number:04d}"
+                job.current_service = active
+                job.batch_items = {it.url: BatchItemState(url=it.url) for it in items}
+                job.current_batch = {
+                    "batch_id": batch_id, "number": job.batch_number, "size": len(items),
+                    "service": _ref(active), "started_at": _now(),
+                }
+                usage = job.usage.setdefault(active.id, {
+                    "service": _ref(active), "batches": 0, "urls": 0, "contacts_saved": 0, "errors": 0,
+                })
+                usage["batches"] += 1
+                job.log(f"Lote #{job.batch_number} ({len(items)} URLs) → {active.name} [{active.service_type}]")
+
+                exhausted = asyncio.Event()
+                exhaust_reason: dict[str, str] = {}
+                outcomes = await asyncio.gather(
+                    *(self._process_url(job, it, active, service is not None, batch_id, fetcher, ai_client,
+                                        exhausted, exhaust_reason, usage) for it in items),
+                    return_exceptions=True,
+                )
+
+                front: list[UrlItem] = []
+                back: list[UrlItem] = []
+                for it, outcome in zip(items, outcomes):
+                    if isinstance(outcome, BaseException):
+                        job.failed += 1
+                        self._push_result(job, it.url, "failed", active, None, 0, 0, 0, f"Error interno: {outcome}")
+                        continue
+                    if outcome.kind == "requeue_front":
+                        front.append(outcome.item)
+                    elif outcome.kind == "requeue_back":
+                        back.append(outcome.item)
+                for it in reversed(front):
+                    job.queue.appendleft(it)
+                job.queue.extend(back)
+
+                if exhausted.is_set() and service is not None:
+                    reason = exhaust_reason.get("reason", "Límite alcanzado")
+                    await asyncio.to_thread(self._mark_exhausted, service.id, reason)
+                    job.rotations_count += 1
+                    next_service = await asyncio.to_thread(self._peek_next, job, service)
+                    job.rotations.append({
+                        "at": _now(), "batch_number": job.batch_number, "kind": "auto",
+                        "from_service": _ref(service),
+                        "to_service": _ref(next_service) if next_service else (
+                            _ref(REGEX_SERVICE) if job.fallback_to_regex else None),
+                        "reason": reason,
+                    })
+                    job.log(
+                        f"{service.name} marcado como agotado ({reason}). {len(front)} URLs reasignadas al siguiente servicio.",
+                        "warning",
+                    )
+
+                job.auto_rotated_from = service.id if (exhausted.is_set() and service is not None) else None
+                job.last_service = active
+                if service is not None:
+                    job.last_service_key = (service.priority, service.id)
+
+            if job.status not in ("exhausted",):
+                if self._stop_event.is_set() and job.queue:
+                    job.status = "stopped"
+                    job.message = f"Detenido manualmente. {len(job.queue)} URLs quedaron pendientes."
+                    job.log(job.message, "warning")
+                else:
+                    job.status = "completed"
+                    job.message = (
+                        f"Completado: {job.processed} procesadas, {job.failed} fallidas, "
+                        f"{job.delegated} delegadas, {job.saved} contactos nuevos."
+                    )
+                    job.log(job.message, "success")
+        except Exception as exc:  # pragma: no cover - defensivo
+            job.status = "failed"
+            job.message = f"Error inesperado del orquestador: {exc}"
+            job.log(job.message, "error")
+        finally:
+            job.finished_at = _now()
+            job.current_batch = None
+            job.batch_items = {}
+            job.page_cache.clear()
+            await fetch_client.aclose()
+            await ai_client.aclose()
+
+    def _peek_next(self, job: JobState, current: ServiceSnapshot) -> ServiceSnapshot | None:
+        saved_key = job.last_service_key
+        job.last_service_key = (current.priority, current.id)
+        try:
+            return self._pick_service(job)
+        finally:
+            job.last_service_key = saved_key
+
+    def _push_result(
+        self, job: JobState, url: str, status: str, service: ServiceSnapshot | None, extractor: str | None,
+        found: int, saved: int, duplicates: int, error: str | None,
+    ) -> None:
+        job.recent_results.append({
+            "url": url, "status": status, "service_name": service.name if service else None,
+            "extractor": extractor, "found": found, "saved": saved, "duplicates": duplicates,
+            "error": error, "finished_at": _now(),
+        })
+
+    def _verify(self, page: PageData, contacts: list[NormalizedContact]) -> list[NormalizedContact]:
+        """Descarta datos que no aparecen en la página (evita alucinaciones del modelo)."""
+        verified: list[NormalizedContact] = []
+        for c in contacts:
+            email = c.email if c.email and page.contains_email(c.email) else None
+            phone = c.phone if c.phone and page.contains_phone(c.phone) else None
+            if email or phone:
+                verified.append(NormalizedContact(email=email, phone=phone, source_url=c.source_url or page.final_url))
+        return verified
+
+    async def _process_url(
+        self, job: JobState, item: UrlItem, service: ServiceSnapshot, use_ai: bool, batch_id: str,
+        fetcher: PageFetcher, ai_client, exhausted: asyncio.Event, exhaust_reason: dict[str, str],
+        usage: dict[str, Any],
+    ) -> UrlOutcome:
+        state = job.batch_items[item.url]
+
+        # 1) Descarga + limpieza (con caché para URLs reasignadas)
+        page = job.page_cache.get(item.url)
+        if page is None:
+            state.state = "fetching"
+            result = await fetcher.fetch(item.url)
+            if not result.ok or result.page is None:
+                state.state = "failed"
+                state.error = result.error
+                job.failed += 1
+                usage["errors"] += 1
+                self._push_result(job, item.url, "failed", service, None, 0, 0, 0, result.error)
+                return UrlOutcome("failed", item)
+            page = result.page
+            job.page_cache[item.url] = page
+
+        contacts: list[NormalizedContact]
+        extractor: str
+
+        # 2) Extracción
+        if not use_ai:
+            contacts = page.regex_contacts()
+            extractor = REGEX_EXTRACTOR
+        elif settings.skip_ai_without_candidates and not page.has_candidates:
+            contacts = []
+            extractor = service.service_type
+        else:
+            if exhausted.is_set() or self._stop_event.is_set():
+                state.state = "requeued"
+                return UrlOutcome("requeue_front", item)
+            state.state = "extracting"
+            task = ExtractionTask(
+                url=page.final_url, title=page.title,
+                content=build_ai_context(page, settings.max_content_chars),
+                candidate_emails=page.emails, candidate_phones=page.phones_loose,
+                job_id=job.job_id, batch_id=batch_id, task_id=uuid.uuid4().hex[:12],
+            )
+            try:
+                provider_result = await run_provider(ai_client, service, task)
+                await asyncio.to_thread(self._record_call, service.id, success=True)
+            except ServiceExhaustedError as exc:
+                await asyncio.to_thread(self._record_call, service.id, success=False, error=str(exc))
+                exhaust_reason.setdefault("reason", f"{exc.reason}: {str(exc)[:200]}")
+                exhausted.set()
+                state.state = "requeued"
+                state.error = str(exc)[:200]
+                return UrlOutcome("requeue_front", item)
+            except ProviderError as exc:
+                failures = await asyncio.to_thread(self._record_call, service.id, success=False, error=str(exc))
+                usage["errors"] += 1
+                if failures >= settings.max_service_failures:
+                    exhaust_reason.setdefault("reason", f"fallos_repetidos ({failures}): {str(exc)[:200]}")
+                    exhausted.set()
+                    state.state = "requeued"
+                    state.error = str(exc)[:200]
+                    return UrlOutcome("requeue_front", item)
+                item.attempts += 1
+                if item.attempts < settings.max_url_attempts:
+                    state.state = "requeued"
+                    state.error = str(exc)[:200]
+                    return UrlOutcome("requeue_back", item)
+                if job.fallback_to_regex:
+                    contacts = page.regex_contacts()
+                    extractor = REGEX_EXTRACTOR
+                else:
+                    state.state = "failed"
+                    state.error = str(exc)[:200]
+                    job.failed += 1
+                    job.page_cache.pop(item.url, None)
+                    self._push_result(job, item.url, "failed", service, None, 0, 0, 0, str(exc)[:300])
+                    return UrlOutcome("failed", item)
+            else:
+                if provider_result.delegated:
+                    state.state = "delegated"
+                    job.delegated += 1
+                    usage["urls"] += 1
+                    job.page_cache.pop(item.url, None)
+                    self._push_result(job, item.url, "delegated", service, service.service_type, 0, 0, 0,
+                                      "Delegado: el flujo enviará los contactos al webhook")
+                    return UrlOutcome("delegated", item)
+                normalized, _invalid = normalize_contact_dicts(provider_result.contacts, page.final_url)
+                contacts = self._verify(page, normalized)
+                extractor = service.service_type
+
+        # 3) Guardado con deduplicación
+        result = await asyncio.to_thread(
+            save_contacts, contacts, service_origin=INTERNAL_ORIGIN, batch_id=batch_id,
+            default_source_url=page.final_url, extracted_by=extractor,
+        )
+        state.state = "done"
+        state.found = len(contacts)
+        state.saved = result.saved
+        state.duplicates = result.ignored_duplicates
+        job.processed += 1
+        job.contacts_found += len(contacts)
+        job.saved += result.saved
+        job.ignored_duplicates += result.ignored_duplicates
+        usage["urls"] += 1
+        usage["contacts_saved"] += result.saved
+        job.page_cache.pop(item.url, None)
+        self._push_result(job, item.url, "done", service, extractor, len(contacts), result.saved,
+                          result.ignored_duplicates, None)
+        return UrlOutcome("done", item)
+
+
+orchestrator = ScraperOrchestrator()
