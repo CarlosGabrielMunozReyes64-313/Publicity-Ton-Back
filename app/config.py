@@ -47,6 +47,31 @@ def _env_list(name: str, default: list[str]) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def normalize_database_url(url: str) -> str:
+    """Adapta la URL de la base de datos al driver que usa SQLAlchemy.
+
+    Railway entrega `postgresql://...` (o `postgres://...` en plantillas antiguas). SQLAlchemy
+    necesita saber el driver: con psycopg 3 el esquema correcto es `postgresql+psycopg://`.
+    Las URLs SQLite y las que ya indican driver se dejan igual.
+    """
+    url = (url or "").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
+def safe_database_url(url: str) -> str:
+    """URL apta para logs: nunca muestra la contraseña."""
+    try:
+        from sqlalchemy.engine import make_url
+
+        return make_url(url).render_as_string(hide_password=True)
+    except Exception:  # pragma: no cover - URL malformada
+        return url.split("@")[-1]
+
+
 DEFAULT_CORS_ORIGIN_REGEX = (
     r"^https?://("
     r"localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]"
@@ -63,12 +88,52 @@ class Settings:
     app_name: str = "Publicity-Ton"
     version: str = "1.0.0"
 
-    # Base de datos común
+    # Base de datos común (bloque 1: scraper, usuarios y contactos empresariales).
+    # Local: SQLite. Railway: ${{Postgres.DATABASE_URL}} (red privada, sin coste de salida).
     database_url: str = field(
-        default_factory=lambda: os.getenv(
-            "DATABASE_URL", f"sqlite:///{(BASE_DIR / 'contacts_storage.db').as_posix()}"
+        default_factory=lambda: normalize_database_url(
+            os.getenv("DATABASE_URL", "").strip()
+            or f"sqlite:///{(BASE_DIR / 'contacts_storage.db').as_posix()}"
         )
     )
+    # Bloque 2: lista de exclusión publicitaria, con su propia conexión. Vacío = misma base
+    # que DATABASE_URL (recomendado: esquema `optout` aislado y triggers entre bloques).
+    optout_database_url: str = field(
+        default_factory=lambda: normalize_database_url(os.getenv("OPTOUT_DATABASE_URL", "").strip())
+    )
+    # Aplica sql/postgres_schema.sql al arrancar (idempotente). Desactívalo si prefieres
+    # ejecutarlo solo como Pre-Deploy Command en Railway (`python -m app.cli db-init`).
+    db_auto_migrate: bool = field(default_factory=lambda: _env_bool("DB_AUTO_MIGRATE", True))
+    db_pool_size: int = field(default_factory=lambda: max(1, _env_int("DB_POOL_SIZE", 5)))
+    db_max_overflow: int = field(default_factory=lambda: max(0, _env_int("DB_MAX_OVERFLOW", 5)))
+    optout_db_pool_size: int = field(default_factory=lambda: max(1, _env_int("OPTOUT_DB_POOL_SIZE", 2)))
+    # true si DATABASE_URL apunta a PgBouncer en modo transacción (desactiva sentencias preparadas)
+    db_pgbouncer: bool = field(default_factory=lambda: _env_bool("DB_PGBOUNCER", False))
+
+    # Usuarios registrados (login con token Bearer)
+    auth_jwt_secret_env: str = field(default_factory=lambda: os.getenv("AUTH_JWT_SECRET", "").strip())
+    auth_secret_file: Path = field(
+        default_factory=lambda: Path(os.getenv("AUTH_SECRET_FILE", str(BASE_DIR / ".auth_jwt_secret")))
+    )
+    auth_token_ttl_minutes: int = field(
+        default_factory=lambda: min(max(_env_int("AUTH_TOKEN_TTL_MINUTES", 480), 5), 60 * 24 * 30)
+    )
+    # Permite que cualquiera solicite una cuenta (queda pendiente hasta que un admin la apruebe)
+    allow_self_registration: bool = field(default_factory=lambda: _env_bool("ALLOW_SELF_REGISTRATION", True))
+    password_min_length: int = field(default_factory=lambda: max(8, _env_int("PASSWORD_MIN_LENGTH", 10)))
+    login_max_attempts: int = field(default_factory=lambda: max(3, _env_int("LOGIN_MAX_ATTEMPTS", 5)))
+    login_window_minutes: int = field(default_factory=lambda: max(1, _env_int("LOGIN_WINDOW_MINUTES", 15)))
+
+    # Lista de exclusión: enlace público de baja para los futuros correos publicitarios
+    optout_public_unsubscribe_enabled: bool = field(
+        default_factory=lambda: _env_bool("OPTOUT_PUBLIC_UNSUBSCRIBE_ENABLED", False)
+    )
+    optout_token_secret_env: str = field(default_factory=lambda: os.getenv("OPTOUT_TOKEN_SECRET", "").strip())
+    max_optout_import_rows: int = field(default_factory=lambda: max(1, _env_int("MAX_OPTOUT_IMPORT_ROWS", 20000)))
+
+    @property
+    def resolved_optout_database_url(self) -> str:
+        return self.optout_database_url or self.database_url
 
     # Seguridad
     webhook_api_keys_env: list[str] = field(default_factory=lambda: _env_list("WEBHOOK_API_KEY", []))
@@ -176,6 +241,41 @@ def get_webhook_api_keys() -> list[str]:
         settings.webhook_key_file.parent.mkdir(parents=True, exist_ok=True)
         settings.webhook_key_file.write_text(key, encoding="utf-8")
     return [key]
+
+
+def auth_secret_from_env() -> bool:
+    return bool(settings.auth_jwt_secret_env)
+
+
+def get_auth_secret() -> str:
+    """Secreto con el que se firman los tokens de sesión (HS256).
+
+    Prioridad: variable `AUTH_JWT_SECRET`. Si no existe, se genera uno y se guarda en
+    `.auth_jwt_secret` (cómodo en local). En Railway el disco es efímero: define la variable
+    o todas las sesiones se cerrarán en cada despliegue.
+    """
+    if settings.auth_jwt_secret_env:
+        return settings.auth_jwt_secret_env
+    try:
+        value = settings.auth_secret_file.read_text(encoding="utf-8").strip()
+        if value:
+            return value
+    except FileNotFoundError:
+        pass
+    value = secrets.token_urlsafe(48)
+    settings.auth_secret_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.auth_secret_file.write_text(value, encoding="utf-8")
+    return value
+
+
+def get_optout_token_secret() -> bytes:
+    """Secreto de los enlaces de baja (`OPTOUT_TOKEN_SECRET` o derivado del de sesión)."""
+    if settings.optout_token_secret_env:
+        return settings.optout_token_secret_env.encode()
+    import hashlib
+    import hmac as _hmac
+
+    return _hmac.new(get_auth_secret().encode(), b"publicity-ton/optout-unsubscribe", hashlib.sha256).digest()
 
 
 def rotate_webhook_key() -> str:

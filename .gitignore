@@ -1,4 +1,13 @@
 venv/
+.venv/
 __pycache__/
 *.pyc
+.pytest_cache/
 .env
+# Base de datos común y clave local del webhook (no versionar)
+contacts_storage.db
+*.db-wal
+*.db-shm
+*.db-journal
+.webhook_api_key
+.auth_jwt_secret

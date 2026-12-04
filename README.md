@@ -44,9 +44,11 @@ Publicity-Ton-Back/
 │   ├── main.py              # App FastAPI, CORS, lifespan (auto-creación de tablas)
 │   ├── config.py            # Variables de entorno y clave del webhook
 │   ├── constants.py         # Orígenes y tipos de servicio (incluye gemini)
-│   ├── database.py          # Engine SQLite (WAL), sesión y migración mínima
-│   ├── models.py            # Tablas contacts y agent_services
-│   ├── security.py          # X-API-Key (webhook) y X-Admin-Key opcional
+│   ├── cli.py               # python -m app.cli db-init | db-status | create-admin | check-optout
+│   ├── database.py          # Dos conexiones: principal (DATABASE_URL) y exclusión (OPTOUT_DATABASE_URL)
+│   ├── models.py            # contacts, agent_services, app_users, company_contacts
+│   ├── models_optout.py     # optout.excluded_contacts (lista de exclusión, base declarativa propia)
+│   ├── security.py          # X-API-Key (webhook), X-Admin-Key opcional y sesiones de usuario (Bearer)
 │   ├── core/
 │   │   ├── normalizer.py    # Normalización de correos, teléfonos y URLs
 │   │   ├── extractor.py     # BeautifulSoup4 + regex (mailto, tel, wa.me, Cloudflare, ofuscados)
@@ -55,7 +57,14 @@ Publicity-Ton-Back/
 │   │   ├── orchestrator.py  # ScraperOrchestrator: cola + lotes de 10 + rotación/fallback
 │   │   ├── storage.py       # Guardado con deduplicación estricta
 │   │   ├── quota.py         # Cuotas diarias (reinicio manual y automático)
-│   │   └── logbus.py        # Buffer de logs en memoria + reparto SSE (terminal en tiempo real)
+│   │   ├── logbus.py        # Buffer de logs en memoria + reparto SSE (terminal en tiempo real)
+│   │   ├── accounts.py      # Aprobación, roles y protección del último admin
+│   │   ├── passwords.py     # Argon2id y política de contraseñas
+│   │   ├── tokens.py        # JWT de sesión y enlaces de baja firmados
+│   │   ├── nit.py           # NIT colombiano: limpieza y dígito de verificación DIAN
+│   │   ├── optout.py        # is_email_excluded, registro, importación y propagación
+│   │   ├── ratelimit.py     # Límite de intentos de login/registro
+│   │   └── errors.py        # Errores con código estable
 │   ├── routers/
 │   │   ├── items.py         # Endpoints /items originales (se mantienen)
 │   │   ├── meta.py          # /api/health, /api/meta
@@ -64,9 +73,15 @@ Publicity-Ton-Back/
 │   │   ├── scrape.py        # /api/scrape/start|status|stop
 │   │   ├── webhook.py       # /api/webhook/ingest|info|rotate-key|schema|openapi.json
 │   │   ├── services.py      # CRUD /api/services
-│   │   └── logs.py          # /api/logs (polling), /api/logs/stream (SSE), DELETE /api/logs
+│   │   ├── logs.py          # /api/logs (polling), /api/logs/stream (SSE), DELETE /api/logs
+│   │   ├── auth.py          # /api/auth/register|login|me|change-password|bootstrap-admin
+│   │   ├── users.py         # /api/users (solo admin): aprobar, desactivar, roles
+│   │   ├── company_contacts.py  # CRUD /api/company-contacts
+│   │   └── optout.py        # /api/optout: registro, check, import, webhook, enlace de baja
 │   └── schemas/             # Modelos Pydantic v2
-├── tests/                   # pytest
+├── sql/postgres_schema.sql  # Esquema PostgreSQL idempotente (tablas, índices, triggers)
+├── docs/POSTGRES_RAILWAY.md # Arquitectura y despliegue en Railway
+├── tests/                   # pytest (SQLite o PostgreSQL con TEST_DATABASE_URL)
 ├── requirements.txt
 ├── requirements-dev.txt
 └── .env.example
@@ -244,6 +259,21 @@ Formatos aceptados (pensados para flujos no-code y salidas de LLM):
 - Alias de campos: `correo`, `mail`, `telefono`, `tel`, `phone_number`, `celular`, `url`, `website`…
 - `service_origin` también por query `?service_origin=n8n` o cabecera `X-Service-Origin`. Valores desconocidos → `custom_agent`.
 - `"dry_run": true` valida y cuenta duplicados sin guardar.
+
+---
+
+## Usuarios registrados, contactos empresariales y lista de exclusión (PostgreSQL)
+
+Guía completa: [`docs/POSTGRES_RAILWAY.md`](docs/POSTGRES_RAILWAY.md).
+
+- **Bloque 1 (`public`)**: `app_users` (nadie entra sin `is_approved` + `is_active`; roles admin,
+  operator y viewer) y `company_contacts` (razón social, NIT único con DV, correo, teléfonos, etc.).
+- **Bloque 2 (`optout`)**: `optout.excluded_contacts`, la lista global de quienes declinaron recibir
+  publicidad. Tiene su propia conexión (`OPTOUT_DATABASE_URL`, vacía = misma base) y triggers que
+  marcan como `unsubscribed` cualquier contacto que coincida.
+- En Railway: `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `AUTH_JWT_SECRET`, `ADMIN_API_KEY` y Pre-Deploy
+  Command `python -m app.cli db-init`. En local sigue funcionando con SQLite.
+- Primer admin: `python -m app.cli create-admin --email tu@correo.co --name "Tu nombre"`.
 
 ---
 

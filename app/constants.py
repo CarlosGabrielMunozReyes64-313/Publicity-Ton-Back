@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import Literal, get_args
 
 # Orígenes válidos para la columna `contacts.service_origin`
@@ -60,3 +61,28 @@ ORIGIN_ALIASES: dict[str, str] = {
     "agent": "custom_agent",
     "openai_compatible": "custom_agent",
 }
+
+
+# --------------------------------------------------------------------------- #
+# Usuarios registrados, contactos empresariales y lista de exclusión
+# (los valores coinciden con los CHECK de sql/postgres_schema.sql)
+# --------------------------------------------------------------------------- #
+class UserRole(str, Enum):
+    """admin: gestiona usuarios y todo lo demás · operator: crea/edita · viewer: solo lectura."""
+
+    ADMIN = "admin"
+    OPERATOR = "operator"
+    VIEWER = "viewer"
+
+
+class MarketingStatus(str, Enum):
+    ACTIVE = "active"  # se le puede escribir
+    UNSUBSCRIBED = "unsubscribed"  # declinó (está en la lista de exclusión)
+    BOUNCED = "bounced"  # el correo rebota
+
+
+class OptoutSource(str, Enum):
+    MANUAL = "manual"  # registrado a mano desde el panel
+    IMPORT = "import"  # lista importada (CSV/JSON)
+    FUTURE_EMAIL_UNSUBSCRIBE = "future_email_unsubscribe"  # enlace de baja de un correo publicitario
+    WEBHOOK = "webhook"  # n8n, proveedor de correo u otro sistema externo

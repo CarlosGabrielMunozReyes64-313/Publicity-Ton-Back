@@ -11,11 +11,24 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.config import get_webhook_api_keys, settings, webhook_key_from_env
+from app.config import auth_secret_from_env, get_webhook_api_keys, settings, webhook_key_from_env
 from app.core.logbus import get_logger, install_log_capture, install_shutdown_signal_hook, logbus
 from app.core.orchestrator import orchestrator
-from app.database import init_db
-from app.routers import contacts, items, logs, meta, scrape, services, stats, webhook
+from app.database import describe_layout, init_db, is_postgres
+from app.routers import (
+    auth,
+    company_contacts,
+    contacts,
+    items,
+    logs,
+    meta,
+    optout,
+    scrape,
+    services,
+    stats,
+    users,
+    webhook,
+)
 
 logger = get_logger("server")
 http_logger = get_logger("http")
@@ -38,7 +51,19 @@ async def lifespan(_app: FastAPI):
     install_shutdown_signal_hook()
     init_db()
     keys = get_webhook_api_keys()
-    logger.info("Publicity-Ton %s iniciado. Base de datos: %s", settings.version, settings.database_url.split("///")[-1])
+    layout = describe_layout()
+    logger.info("Publicity-Ton %s iniciado. Base de datos: %s", settings.version, layout["main"])
+    if layout["optout_mode"] == "schema":
+        logger.info(
+            "Lista de exclusión: esquema `optout` en la misma base (conexión propia)%s",
+            " con triggers entre bloques" if layout["db_triggers"] else "",
+        )
+    else:
+        logger.info("Lista de exclusión en base separada: %s (propagación desde la app)", layout["optout"])
+    if is_postgres() and not auth_secret_from_env():
+        logger.warning("Define AUTH_JWT_SECRET: sin ella las sesiones se cierran en cada despliegue")
+    if is_postgres() and not settings.admin_api_key:
+        logger.warning("ADMIN_API_KEY vacía: el panel de scraping queda abierto. Defínela en producción.")
     if not webhook_key_from_env():
         logger.warning("X-API-Key del webhook guardada en %s", settings.webhook_key_file)
     logger.info("Webhook listo en POST /api/webhook/ingest (%d clave(s) válidas)", len(keys))
@@ -85,7 +110,9 @@ class RequestLogMiddleware:
             level = logging.ERROR if status_code >= 500 else logging.WARNING if status_code >= 400 else logging.INFO
             elapsed = (time.perf_counter() - started) * 1000
             query = scope.get("query_string", b"").decode("latin-1")
-            shown = f"{path}?{query}" if query and not path.startswith("/api/logs") and "admin_key" not in query else path
+            # Sin parámetros en rutas con datos personales o secretos (correos, tokens de baja)
+            private = path.startswith(("/api/logs", "/api/optout", "/api/auth")) or "admin_key" in query
+            shown = f"{path}?{query}" if query and not private else path
             http_logger.log(level, "%s %s → %d (%.0f ms)", method, shown, status_code, elapsed)
 
         async def send_wrapper(message):  # type: ignore[no-untyped-def]
@@ -178,6 +205,12 @@ app.include_router(webhook.router)
 app.include_router(services.router)
 app.include_router(logs.router)
 
+# Usuarios registrados, contactos empresariales y lista de exclusión (PostgreSQL)
+app.include_router(auth.router)
+app.include_router(users.router)
+app.include_router(company_contacts.router)
+app.include_router(optout.router)
+
 
 @app.get("/")
 def inicio():
@@ -185,4 +218,5 @@ def inicio():
         "mensaje": "¡Bienvenido a Publicity-Ton!",
         "docs": "/docs",
         "webhook": "POST /api/webhook/ingest (cabecera X-API-Key)",
+        "login": "POST /api/auth/login",
     }

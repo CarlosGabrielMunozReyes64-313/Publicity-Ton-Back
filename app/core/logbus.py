@@ -32,6 +32,10 @@ CATEGORIES: tuple[str, ...] = (
     "webhook",
     "services",
     "contacts",
+    "database",
+    "auth",
+    "users",
+    "optout",
 )
 
 LEVELS: tuple[str, ...] = ("DEBUG", "INFO", "WARN", "ERROR")

@@ -1,0 +1,157 @@
+"""Reglas de gestión de usuarios registrados (aprobación, roles y bloqueo).
+
+- Solo un admin aprobado y activo puede aprobar, desactivar o cambiar roles.
+- Nunca puede quedar el sistema sin un admin habilitado (protección del último admin).
+- Un admin no puede desactivarse ni quitarse el rol a sí mismo (evita quedarse fuera).
+- Desactivar, restablecer la contraseña o cambiar el rol incrementa `token_version`:
+  las sesiones abiertas de ese usuario dejan de valer de inmediato.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.constants import UserRole
+from app.core.logbus import get_logger
+from app.core.passwords import generate_temporary_password, hash_password
+from app.models import AppUser
+
+log = get_logger("users")
+
+
+class AccountRuleError(Exception):
+    def __init__(self, code: str, message: str, status_code: int = 409) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+def _enabled_admin_ids(db: Session) -> list[uuid.UUID]:
+    """Admins habilitados, bloqueando sus filas (FOR UPDATE en PostgreSQL) hasta el commit.
+
+    Así dos admins que se desactivan mutuamente al mismo tiempo no dejan el sistema sin admins.
+    """
+    stmt = (
+        select(AppUser.id)
+        .where(AppUser.role == UserRole.ADMIN, AppUser.is_approved.is_(True), AppUser.is_active.is_(True))
+        .with_for_update()
+    )
+    return list(db.scalars(stmt))
+
+
+def has_any_admin(db: Session) -> bool:
+    return db.scalar(select(AppUser.id).where(AppUser.role == UserRole.ADMIN).limit(1)) is not None
+
+
+def _guard_admin_removal(db: Session, target: AppUser, actor: AppUser, action: str) -> None:
+    if target.id == actor.id:
+        raise AccountRuleError("SELF_LOCKOUT", f"No puedes {action} tu propia cuenta de administrador")
+    if target.role == UserRole.ADMIN and target.can_access:
+        admins = _enabled_admin_ids(db)
+        if len(admins) <= 1 and target.id in admins:
+            raise AccountRuleError("LAST_ADMIN", "Debe quedar al menos un administrador habilitado")
+
+
+def approve(db: Session, target: AppUser, actor: AppUser, role: UserRole | None = None) -> AppUser:
+    if role is not None and role != target.role:
+        if target.role == UserRole.ADMIN:
+            _guard_admin_removal(db, target, actor, "quitar el rol de admin a")
+        target.role = role
+    if not target.is_approved:
+        target.is_approved = True
+        target.approved_by = actor.id
+        target.approved_at = datetime.now(timezone.utc)
+    target.is_active = True
+    db.commit()
+    db.refresh(target)
+    log.info("Usuario aprobado: %s (rol %s) por %s", target.email, target.role.value, actor.email)
+    return target
+
+
+def deactivate(db: Session, target: AppUser, actor: AppUser) -> AppUser:
+    _guard_admin_removal(db, target, actor, "desactivar")
+    if target.is_active:
+        target.is_active = False
+        target.token_version += 1
+        db.commit()
+        db.refresh(target)
+        log.warning("Acceso suspendido: %s por %s", target.email, actor.email)
+    return target
+
+
+def activate(db: Session, target: AppUser, actor: AppUser) -> AppUser:
+    if not target.is_approved:
+        raise AccountRuleError("PENDING_APPROVAL", "La cuenta aún no está aprobada: apruébala primero", 409)
+    if not target.is_active:
+        target.is_active = True
+        db.commit()
+        db.refresh(target)
+        log.info("Acceso reactivado: %s por %s", target.email, actor.email)
+    return target
+
+
+def change_role(db: Session, target: AppUser, actor: AppUser, role: UserRole) -> AppUser:
+    if role == target.role:
+        return target
+    if target.role == UserRole.ADMIN:
+        _guard_admin_removal(db, target, actor, "quitar el rol de admin a")
+    previous = target.role
+    target.role = role
+    target.token_version += 1
+    db.commit()
+    db.refresh(target)
+    log.info("Rol de %s: %s → %s (por %s)", target.email, previous.value, role.value, actor.email)
+    return target
+
+
+def reset_password(db: Session, target: AppUser, actor: AppUser) -> str:
+    temporary = generate_temporary_password()
+    target.password_hash = hash_password(temporary)
+    target.token_version += 1
+    db.commit()
+    log.warning("Contraseña restablecida para %s por %s", target.email, actor.email)
+    return temporary
+
+
+def reject_pending(db: Session, target: AppUser, actor: AppUser) -> None:
+    if target.is_approved or target.approved_at is not None:
+        raise AccountRuleError(
+            "ALREADY_APPROVED", "Solo se eliminan solicitudes pendientes; para cuentas aprobadas usa desactivar"
+        )
+    db.delete(target)
+    db.commit()
+    log.info("Solicitud de acceso rechazada: %s por %s", target.email, actor.email)
+
+
+def create_admin(db: Session, *, email: str, full_name: str, password: str) -> AppUser:
+    """Crea (o promueve) un admin aprobado. Usado por el bootstrap y por la CLI."""
+    user = db.scalar(select(AppUser).where(AppUser.email == email))
+    now = datetime.now(timezone.utc)
+    if user is None:
+        user = AppUser(
+            email=email,
+            full_name=full_name,
+            password_hash=hash_password(password),
+            role=UserRole.ADMIN,
+            is_approved=True,
+            is_active=True,
+            approved_at=now,
+        )
+        db.add(user)
+    else:
+        user.full_name = full_name or user.full_name
+        user.password_hash = hash_password(password)
+        user.role = UserRole.ADMIN
+        user.is_approved = True
+        user.is_active = True
+        user.approved_at = user.approved_at or now
+        user.token_version += 1
+    db.commit()
+    db.refresh(user)
+    log.warning("Administrador habilitado: %s", user.email)
+    return user
