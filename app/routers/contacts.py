@@ -15,12 +15,14 @@ from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.constants import ServiceOrigin
+from app.core.logbus import get_logger
 from app.database import SessionLocal, get_db
 from app.models import Contact
 from app.schemas.contact import ContactOut, ContactPage
 from app.security import require_admin
 
 router = APIRouter(prefix="/api/contacts", tags=["contacts"], dependencies=[Depends(require_admin)])
+log = get_logger("contacts")
 
 SortField = Literal["created_at", "email", "phone", "service_origin", "id"]
 HasFilter = Literal["email", "phone", "both"]
@@ -144,6 +146,10 @@ def export_contacts(
             first = False
         yield "\n]\n"
 
+    filters = ", ".join(
+        f"{k}={v}" for k, v in {"q": q, "origen": service_origin, "lote": batch_id, "tipo": has}.items() if v
+    )
+    log.info("Exportación %s solicitada%s", format.upper(), f" ({filters})" if filters else "")
     media = "text/csv; charset=utf-8" if format == "csv" else "application/json; charset=utf-8"
     return StreamingResponse(
         csv_stream() if format == "csv" else json_stream(),
@@ -157,6 +163,8 @@ def delete_contact(contact_id: int, db: Session = Depends(get_db)) -> Response:
     row = db.get(Contact, contact_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contacto no encontrado")
+    label = row.email or row.phone
     db.delete(row)
     db.commit()
+    log.info("Contacto eliminado: %s (id %d)", label, contact_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -8,7 +8,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.core.logbus import get_logger
 from app.models import AgentService
+
+log = get_logger("services")
 
 try:  # zoneinfo puede no tener datos en Windows sin el paquete `tzdata`
     from zoneinfo import ZoneInfo
@@ -48,4 +51,6 @@ def refresh_daily_limits(db: Session) -> int:
         changed += 1
     if changed:
         db.commit()
+        if settings.auto_reset_daily_limits:
+            log.info("Nuevo día (%s): cuotas diarias reiniciadas en %d servicio(s)", today, changed)
     return changed

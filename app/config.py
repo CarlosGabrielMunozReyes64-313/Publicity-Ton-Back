@@ -114,6 +114,11 @@ class Settings:
     # Webhook
     max_contacts_per_ingest: int = field(default_factory=lambda: _env_int("MAX_CONTACTS_PER_INGEST", 5000))
 
+    # Terminal en tiempo real (logs en memoria)
+    log_level: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO")
+    log_buffer_size: int = field(default_factory=lambda: max(100, _env_int("LOG_BUFFER_SIZE", 2000)))
+    log_http_requests: bool = field(default_factory=lambda: _env_bool("LOG_HTTP_REQUESTS", True))
+
 
 settings = Settings()
 

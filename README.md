@@ -54,7 +54,8 @@ Publicity-Ton-Back/
 │   │   ├── providers.py     # Conectores: gemini, openai_compatible, dify, coze, n8n, make, zapier, botpress
 │   │   ├── orchestrator.py  # ScraperOrchestrator: cola + lotes de 10 + rotación/fallback
 │   │   ├── storage.py       # Guardado con deduplicación estricta
-│   │   └── quota.py         # Cuotas diarias (reinicio manual y automático)
+│   │   ├── quota.py         # Cuotas diarias (reinicio manual y automático)
+│   │   └── logbus.py        # Buffer de logs en memoria + reparto SSE (terminal en tiempo real)
 │   ├── routers/
 │   │   ├── items.py         # Endpoints /items originales (se mantienen)
 │   │   ├── meta.py          # /api/health, /api/meta
@@ -62,7 +63,8 @@ Publicity-Ton-Back/
 │   │   ├── contacts.py      # /api/contacts, /api/contacts/export
 │   │   ├── scrape.py        # /api/scrape/start|status|stop
 │   │   ├── webhook.py       # /api/webhook/ingest|info|rotate-key|schema|openapi.json
-│   │   └── services.py      # CRUD /api/services
+│   │   ├── services.py      # CRUD /api/services
+│   │   └── logs.py          # /api/logs (polling), /api/logs/stream (SSE), DELETE /api/logs
 │   └── schemas/             # Modelos Pydantic v2
 ├── tests/                   # pytest
 ├── requirements.txt
@@ -167,9 +169,39 @@ Cuerpo que reciben los webhooks (n8n/Make/Zapier/Botpress):
 | POST | `/api/services/reset-all` | Reiniciar cuota de todos |
 | POST | `/api/services/{id}/test` | Prueba de conexión con una página de ejemplo |
 | DELETE | `/api/services/{id}` | Eliminar |
+| GET | `/api/logs` | Logs del backend: `since_id`, `limit`, `level=INFO,WARN,ERROR`, `category=rotation,webhook…` |
+| GET | `/api/logs/stream` | Logs en tiempo real por Server-Sent Events (`since_id`, `backlog`, `Last-Event-ID`) |
+| DELETE | `/api/logs` | Limpia el buffer de logs del backend |
 | * | `/items` | Endpoints originales del proyecto |
 
 Si defines `ADMIN_API_KEY`, todas las rutas `/api/*` excepto `health`, `meta`, `webhook/ingest`, `webhook/schema` y `webhook/openapi.json` exigen `X-Admin-Key` (o `Authorization: Bearer`).
+
+---
+
+## Terminal en tiempo real (logs)
+
+Todo lo que ocurre en el servidor se guarda en un buffer circular en memoria (`LOG_BUFFER_SIZE`, 2000 entradas por defecto) y se reparte en vivo a la pestaña **Terminal** del frontend:
+
+| Categoría | Qué registra |
+|---|---|
+| `server` | Arranque/parada de FastAPI y uvicorn, errores no controlados |
+| `http` | Peticiones a `/api` con estado y duración (se omiten las consultas periódicas del panel salvo que fallen) |
+| `orchestrator` | Inicio/fin de trabajos y resultado de cada URL (✓ nuevos/duplicados, ✗ errores de descarga) |
+| `rotation` | Asignación de cada lote de 10 al servicio en turno, cambios de turno y servicios agotados (429, 401/403, fallos repetidos) |
+| `fallback` | Reintentos, paso al extractor regex y tareas delegadas a webhooks asíncronos |
+| `webhook` | Cada ingesta en `/api/webhook/ingest` (recibidos, válidos, nuevos, duplicados) y claves rechazadas |
+| `services` | Alta, edición, activación, pruebas y reinicio de cuotas |
+| `contacts` | Exportaciones y eliminaciones |
+
+Formato de cada entrada:
+
+```json
+{"id": 42, "ts": "2026-12-04T15:18:38.737Z", "source": "backend", "level": "WARN", "category": "rotation", "message": "…", "logger": "publicity_ton.rotation"}
+```
+
+- Polling: `GET /api/logs?since_id=41` devuelve solo lo nuevo.
+- Streaming: `GET /api/logs/stream` (SSE, evento `log` y evento `clear`). Con `ADMIN_API_KEY` activa, el stream acepta `?admin_key=` porque `EventSource` no envía cabeceras.
+- Los mismos mensajes salen por consola con el formato `NIVEL [categoría] mensaje`. Al detener el servidor (Ctrl+C o `--reload`) los streams abiertos se cierran para no bloquear el apagado.
 
 ---
 

@@ -14,6 +14,7 @@ Flujo por lote:
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import uuid
 from collections import deque
@@ -27,6 +28,7 @@ from app.config import settings
 from app.constants import INTERNAL_ORIGIN, REGEX_EXTRACTOR
 from app.core.extractor import PageData, build_ai_context
 from app.core.fetcher import PageFetcher, build_fetch_client
+from app.core.logbus import get_logger
 from app.core.normalizer import NormalizedContact, normalize_contact_dicts, split_url_text
 from app.core.providers import (
     ExtractionTask,
@@ -42,6 +44,9 @@ from app.database import SessionLocal
 from app.models import AgentService
 
 _COUNTER_LOCK = threading.Lock()
+
+_LOG_LEVELS = {"info": logging.INFO, "success": logging.INFO, "warning": logging.WARNING, "error": logging.ERROR}
+_loggers = {name: get_logger(name) for name in ("orchestrator", "rotation", "fallback")}
 
 REGEX_SERVICE = ServiceSnapshot(
     id=0, name="Extractor regex interno", service_type=REGEX_EXTRACTOR,
@@ -126,8 +131,12 @@ class JobState:
     events: deque = field(default_factory=lambda: deque(maxlen=200))
     page_cache: dict[str, PageData] = field(default_factory=dict)
 
-    def log(self, message: str, level: str = "info") -> None:
+    def log(self, message: str, level: str = "info", category: str = "orchestrator") -> None:
+        """Evento del trabajo: se muestra en el monitor y se envía a la terminal en tiempo real."""
         self.events.append({"at": _now(), "level": level, "message": message})
+        _loggers.get(category, _loggers["orchestrator"]).log(
+            _LOG_LEVELS.get(level, logging.INFO), "[%s] %s", self.job_id, message
+        )
 
 
 class ScraperOrchestrator:
@@ -345,7 +354,11 @@ class ScraperOrchestrator:
                             job.log(job.message + " URLs pendientes conservadas en la cola.", "error")
                             break
                         if not regex_notice_sent:
-                            job.log("Sin servicios disponibles: se continúa con el extractor regex interno", "warning")
+                            job.log(
+                                "Sin servicios disponibles: se continúa con el extractor regex interno",
+                                "warning",
+                                "fallback",
+                            )
                             regex_notice_sent = True
                 active = service or REGEX_SERVICE
 
@@ -356,11 +369,15 @@ class ScraperOrchestrator:
                     and job.last_service.id != job.auto_rotated_from
                 ):
                     job.turn_changes += 1
+                    reason = "Turno rotativo" if job.rotation_mode == "round_robin" else "Cambio de servicio"
                     job.rotations.append({
                         "at": _now(), "batch_number": job.batch_number + 1, "kind": "turn",
                         "from_service": _ref(job.last_service), "to_service": _ref(active),
-                        "reason": "Turno rotativo" if job.rotation_mode == "round_robin" else "Cambio de servicio",
+                        "reason": reason,
                     })
+                    _loggers["rotation"].info(
+                        "[%s] %s: %s → %s", job.job_id, reason, job.last_service.name, active.name
+                    )
 
                 size = min(job.batch_size, active.batch_size or job.batch_size)
                 items = [job.queue.popleft() for _ in range(min(size, len(job.queue)))]
@@ -376,7 +393,11 @@ class ScraperOrchestrator:
                     "service": _ref(active), "batches": 0, "urls": 0, "contacts_saved": 0, "errors": 0,
                 })
                 usage["batches"] += 1
-                job.log(f"Lote #{job.batch_number} ({len(items)} URLs) → {active.name} [{active.service_type}]")
+                job.log(
+                    f"Lote #{job.batch_number} ({len(items)} URLs) → {active.name} [{active.service_type}]",
+                    "info",
+                    "rotation",
+                )
 
                 exhausted = asyncio.Event()
                 exhaust_reason: dict[str, str] = {}
@@ -390,6 +411,9 @@ class ScraperOrchestrator:
                 back: list[UrlItem] = []
                 for it, outcome in zip(items, outcomes):
                     if isinstance(outcome, BaseException):
+                        _loggers["orchestrator"].error(
+                            "[%s] Error interno procesando %s: %r", job.job_id, it.url, outcome
+                        )
                         job.failed += 1
                         self._push_result(job, it.url, "failed", active, None, 0, 0, 0, f"Error interno: {outcome}")
                         continue
@@ -413,9 +437,12 @@ class ScraperOrchestrator:
                             _ref(REGEX_SERVICE) if job.fallback_to_regex else None),
                         "reason": reason,
                     })
+                    target = next_service.name if next_service else (
+                        REGEX_SERVICE.name if job.fallback_to_regex else "ninguno (cola en pausa)")
                     job.log(
-                        f"{service.name} marcado como agotado ({reason}). {len(front)} URLs reasignadas al siguiente servicio.",
+                        f"{service.name} marcado como agotado ({reason}). {len(front)} URLs reasignadas → {target}.",
                         "warning",
+                        "rotation",
                     )
 
                 job.auto_rotated_from = service.id if (exhausted.is_set() and service is not None) else None
@@ -493,6 +520,7 @@ class ScraperOrchestrator:
                 job.failed += 1
                 usage["errors"] += 1
                 self._push_result(job, item.url, "failed", service, None, 0, 0, 0, result.error)
+                _loggers["orchestrator"].warning("[%s] ✗ %s: %s", job.job_id, item.url, result.error)
                 return UrlOutcome("failed", item)
             page = result.page
             job.page_cache[item.url] = page
@@ -523,6 +551,11 @@ class ScraperOrchestrator:
                 await asyncio.to_thread(self._record_call, service.id, success=True)
             except ServiceExhaustedError as exc:
                 await asyncio.to_thread(self._record_call, service.id, success=False, error=str(exc))
+                if not exhausted.is_set():
+                    _loggers["rotation"].warning(
+                        "[%s] %s respondió límite/autenticación (%s): se rota el lote al siguiente servicio",
+                        job.job_id, service.name, exc.reason,
+                    )
                 exhaust_reason.setdefault("reason", f"{exc.reason}: {str(exc)[:200]}")
                 exhausted.set()
                 state.state = "requeued"
@@ -531,6 +564,11 @@ class ScraperOrchestrator:
             except ProviderError as exc:
                 failures = await asyncio.to_thread(self._record_call, service.id, success=False, error=str(exc))
                 usage["errors"] += 1
+                _loggers["fallback"].warning(
+                    "[%s] %s falló en %s (fallo %d/%d, intento %d): %s",
+                    job.job_id, service.name, item.url, failures, settings.max_service_failures,
+                    item.attempts + 1, str(exc)[:240],
+                )
                 if failures >= settings.max_service_failures:
                     exhaust_reason.setdefault("reason", f"fallos_repetidos ({failures}): {str(exc)[:200]}")
                     exhausted.set()
@@ -541,16 +579,21 @@ class ScraperOrchestrator:
                 if item.attempts < settings.max_url_attempts:
                     state.state = "requeued"
                     state.error = str(exc)[:200]
+                    _loggers["fallback"].info("[%s] %s vuelve a la cola para otro intento", job.job_id, item.url)
                     return UrlOutcome("requeue_back", item)
                 if job.fallback_to_regex:
                     contacts = page.regex_contacts()
                     extractor = REGEX_EXTRACTOR
+                    _loggers["fallback"].warning(
+                        "[%s] %s: intentos de IA agotados, se usa el extractor regex interno", job.job_id, item.url
+                    )
                 else:
                     state.state = "failed"
                     state.error = str(exc)[:200]
                     job.failed += 1
                     job.page_cache.pop(item.url, None)
                     self._push_result(job, item.url, "failed", service, None, 0, 0, 0, str(exc)[:300])
+                    _loggers["orchestrator"].error("[%s] ✗ %s: %s", job.job_id, item.url, str(exc)[:240])
                     return UrlOutcome("failed", item)
             else:
                 if provider_result.delegated:
@@ -560,10 +603,19 @@ class ScraperOrchestrator:
                     job.page_cache.pop(item.url, None)
                     self._push_result(job, item.url, "delegated", service, service.service_type, 0, 0, 0,
                                       "Delegado: el flujo enviará los contactos al webhook")
+                    _loggers["fallback"].info(
+                        "[%s] %s delegada a %s: los contactos llegarán por el webhook", job.job_id, item.url, service.name
+                    )
                     return UrlOutcome("delegated", item)
                 normalized, _invalid = normalize_contact_dicts(provider_result.contacts, page.final_url)
                 contacts = self._verify(page, normalized)
                 extractor = service.service_type
+                discarded = len(normalized) - len(contacts)
+                if discarded > 0:
+                    _loggers["orchestrator"].warning(
+                        "[%s] %s devolvió %d contacto(s) que no aparecen en %s: descartados",
+                        job.job_id, service.name, discarded, item.url,
+                    )
 
         # 3) Guardado con deduplicación
         result = await asyncio.to_thread(
@@ -583,6 +635,10 @@ class ScraperOrchestrator:
         job.page_cache.pop(item.url, None)
         self._push_result(job, item.url, "done", service, extractor, len(contacts), result.saved,
                           result.ignored_duplicates, None)
+        _loggers["orchestrator"].info(
+            "[%s] ✓ %s → %d encontrados, %d nuevos, %d duplicados (%s)",
+            job.job_id, item.url, len(contacts), result.saved, result.ignored_duplicates, extractor,
+        )
         return UrlOutcome("done", item)
 
 

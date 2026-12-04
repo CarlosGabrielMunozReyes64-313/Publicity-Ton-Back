@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 import secrets
 from datetime import datetime, timezone
@@ -9,12 +10,14 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, s
 
 from app.config import get_webhook_api_keys, rotate_webhook_key, settings, webhook_key_from_env
 from app.constants import ORIGIN_ALIASES, WEBHOOK_ORIGINS
+from app.core.logbus import get_logger
 from app.core.normalizer import normalize_contact_dicts
 from app.core.storage import save_contacts
 from app.schemas.webhook import IngestPayload, IngestResponse, RotateKeyResult, WebhookInfo
 from app.security import mask_secret, require_admin, require_webhook_key
 
 router = APIRouter(prefix="/api/webhook", tags=["webhook"])
+log = get_logger("webhook")
 
 INGEST_PATH = "/api/webhook/ingest"
 
@@ -71,8 +74,15 @@ def ingest(
     origin_query: str | None = Query(None, alias="service_origin"),
     origin_header: str | None = Header(None, alias="X-Service-Origin"),
 ) -> IngestResponse:
-    origin = resolve_origin(payload.service_origin or origin_query or origin_header)
+    raw_origin = payload.service_origin or origin_query or origin_header
+    origin = resolve_origin(raw_origin)
+    if raw_origin and origin == "custom_agent" and raw_origin.strip().lower() != "custom_agent":
+        log.warning("service_origin desconocido '%s': se guarda como custom_agent", raw_origin)
     if len(payload.contacts) > settings.max_contacts_per_ingest:
+        log.warning(
+            "Ingesta rechazada de %s: %d contactos (máximo %d)",
+            origin, len(payload.contacts), settings.max_contacts_per_ingest,
+        )
         raise HTTPException(
             status.HTTP_413_CONTENT_TOO_LARGE if hasattr(status, "HTTP_413_CONTENT_TOO_LARGE") else 413,
             detail=f"Máximo {settings.max_contacts_per_ingest} contactos por solicitud",
@@ -88,6 +98,12 @@ def ingest(
         batch_id=batch_id,
         default_source_url=payload.source_url,
         dry_run=payload.dry_run,
+    )
+    log.log(
+        logging.INFO if valid or not raw_contacts else logging.WARNING,
+        "%sIngesta %s · lote %s: %d recibidos, %d válidos, %d nuevos, %d duplicados, %d no válidos",
+        "[dry_run] " if payload.dry_run else "",
+        origin, batch_id, len(raw_contacts), len(valid), result.saved, result.ignored_duplicates, invalid,
     )
     return IngestResponse(
         status="ok",
@@ -131,6 +147,7 @@ def rotate_key() -> RotateKeyResult:
         key = rotate_webhook_key()
     except RuntimeError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    log.warning("Se generó una nueva X-API-Key: la anterior deja de funcionar")
     return RotateKeyResult(api_key=key, api_key_hint=mask_secret(key) or "")
 
 

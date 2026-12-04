@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.core.logbus import get_logger
 from app.core.providers import (
     ExtractionTask,
     ProviderError,
@@ -28,6 +31,7 @@ from app.schemas.service import (
 from app.security import mask_secret, require_admin
 
 router = APIRouter(prefix="/api/services", tags=["services"], dependencies=[Depends(require_admin)])
+log = get_logger("services")
 
 _WEBHOOK_TYPES = {"n8n", "make", "zapier", "botpress"}
 
@@ -148,6 +152,7 @@ def create_service(body: ServiceCreate, db: Session = Depends(get_db)) -> Servic
     db.add(svc)
     db.commit()
     db.refresh(svc)
+    log.info("Servicio creado: %s [%s], lote de %d, turno %d", svc.name, svc.service_type, svc.batch_size, svc.priority)
     return to_out(svc)
 
 
@@ -157,6 +162,7 @@ def reset_all(db: Session = Depends(get_db)) -> BulkResetResult:
     for svc in rows:
         reset_service_quota(svc)
     db.commit()
+    log.info("Cuota diaria reiniciada en %d servicios", len(rows))
     return BulkResetResult(reset=len(rows))
 
 
@@ -187,6 +193,7 @@ def update_service(service_id: int, body: ServiceUpdate, db: Session = Depends(g
     _apply_defaults(svc)
     db.commit()
     db.refresh(svc)
+    log.info("Servicio actualizado: %s [%s]", svc.name, svc.service_type)
     return to_out(svc)
 
 
@@ -195,6 +202,7 @@ def toggle_service(service_id: int, body: ServiceToggle | None = None, db: Sessi
     svc = _get_or_404(db, service_id)
     svc.is_active = (not svc.is_active) if body is None or body.is_active is None else body.is_active
     db.commit()
+    log.info("Servicio %s: %s", "activado" if svc.is_active else "desactivado", svc.name)
     db.refresh(svc)
     return to_out(svc)
 
@@ -204,6 +212,7 @@ def reset_limit(service_id: int, db: Session = Depends(get_db)) -> ServiceOut:
     svc = _get_or_404(db, service_id)
     reset_service_quota(svc)
     db.commit()
+    log.info("Cuota diaria reiniciada: %s vuelve a la rotación", svc.name)
     db.refresh(svc)
     return to_out(svc)
 
@@ -259,12 +268,19 @@ async def test_service(service_id: int, db: Session = Depends(get_db)) -> Servic
     if not outcome.ok:
         svc.last_error = outcome.message
     db.commit()
+    log.log(
+        logging.INFO if outcome.ok else logging.WARNING,
+        "Prueba de %s [%s]: %s (%s) %s",
+        svc.name, svc.service_type, outcome.status, f"{outcome.latency_ms} ms", outcome.message[:200],
+    )
     return outcome
 
 
 @router.delete("/{service_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Elimina un servicio")
 def delete_service(service_id: int, db: Session = Depends(get_db)) -> Response:
     svc = _get_or_404(db, service_id)
+    name = svc.name
     db.delete(svc)
     db.commit()
+    log.info("Servicio eliminado: %s", name)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

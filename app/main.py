@@ -2,29 +2,96 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_webhook_api_keys, settings, webhook_key_from_env
+from app.core.logbus import get_logger, install_log_capture, install_shutdown_signal_hook, logbus
 from app.core.orchestrator import orchestrator
 from app.database import init_db
-from app.routers import contacts, items, meta, scrape, services, stats, webhook
+from app.routers import contacts, items, logs, meta, scrape, services, stats, webhook
 
-logger = logging.getLogger("publicity_ton")
+logger = get_logger("server")
+http_logger = get_logger("http")
+
+# Rutas que el panel consulta periódicamente: no se registran salvo que fallen
+_QUIET_GET_PREFIXES = (
+    "/api/logs",
+    "/api/scrape/status",
+    "/api/health",
+    "/api/meta",
+    "/api/stats",
+)
+_QUIET_GET_EXACT = {"/api/contacts", "/api/services"}
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    install_log_capture()
+    logbus.bind_loop(asyncio.get_running_loop())
+    install_shutdown_signal_hook()
     init_db()
     keys = get_webhook_api_keys()
+    logger.info("Publicity-Ton %s iniciado. Base de datos: %s", settings.version, settings.database_url.split("///")[-1])
     if not webhook_key_from_env():
         logger.warning("X-API-Key del webhook guardada en %s", settings.webhook_key_file)
     logger.info("Webhook listo en POST /api/webhook/ingest (%d clave(s) válidas)", len(keys))
+    if settings.admin_api_key:
+        logger.info("Protección de administración activa (X-Admin-Key)")
     yield
+    logger.info("Servidor detenido")
+    logbus.close_subscribers()
     await orchestrator.shutdown()
+
+
+class RequestLogMiddleware:
+    """Registra cada petición HTTP (método, ruta, estado y duración) en la terminal."""
+
+    def __init__(self, app) -> None:  # type: ignore[no-untyped-def]
+        self.app = app
+
+    async def __call__(self, scope, receive, send):  # type: ignore[no-untyped-def]
+        if scope["type"] != "http" or not settings.log_http_requests:
+            await self.app(scope, receive, send)
+            return
+        method: str = scope["method"]
+        path: str = scope["path"]
+        started = time.perf_counter()
+        logged = False
+
+        def emit(status_code: int) -> None:
+            if method == "OPTIONS":
+                return
+            quiet = (
+                not path.startswith("/api")
+                or (method == "GET" and (path.startswith(_QUIET_GET_PREFIXES) or path in _QUIET_GET_EXACT))
+            )
+            if quiet and status_code < 400:
+                return
+            level = logging.ERROR if status_code >= 500 else logging.WARNING if status_code >= 400 else logging.INFO
+            elapsed = (time.perf_counter() - started) * 1000
+            query = scope.get("query_string", b"").decode("latin-1")
+            shown = f"{path}?{query}" if query and not path.startswith("/api/logs") and "admin_key" not in query else path
+            http_logger.log(level, "%s %s → %d (%.0f ms)", method, shown, status_code, elapsed)
+
+        async def send_wrapper(message):  # type: ignore[no-untyped-def]
+            nonlocal logged
+            if message["type"] == "http.response.start" and not logged:
+                logged = True
+                emit(message["status"])
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception:
+            if not logged:
+                http_logger.exception("%s %s → 500 (excepción no controlada)", method, path)
+            raise
 
 
 app = FastAPI(
@@ -39,6 +106,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(RequestLogMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -57,6 +125,7 @@ app.include_router(contacts.router)
 app.include_router(scrape.router)
 app.include_router(webhook.router)
 app.include_router(services.router)
+app.include_router(logs.router)
 
 
 @app.get("/")
