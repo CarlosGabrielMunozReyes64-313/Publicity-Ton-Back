@@ -32,6 +32,13 @@ def health() -> dict:
 @router.get("/meta", summary="Catálogos y configuración pública para el frontend")
 def meta() -> dict:
     return {
+        "server_time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "public_base_url": settings.public_base_url or None,
+        "cors": {
+            "allow_all": settings.cors_allow_all,
+            "origins": list(settings.cors_origins),
+            "origin_regex": None if settings.cors_allow_all else settings.cors_origin_regex,
+        },
         "app": settings.app_name,
         "version": settings.version,
         "admin_auth_enabled": bool(settings.admin_api_key),

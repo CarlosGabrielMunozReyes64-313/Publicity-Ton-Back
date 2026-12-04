@@ -147,7 +147,7 @@ Cuerpo que reciben los webhooks (n8n/Make/Zapier/Botpress):
 | Método | Ruta | Descripción |
 |---|---|---|
 | GET | `/api/health` | Estado del servidor y de la base de datos |
-| GET | `/api/meta` | Catálogos (orígenes, tipos, valores por defecto) |
+| GET | `/api/meta` | Catálogos (orígenes, tipos, valores por defecto), hora del servidor y configuración CORS |
 | GET | `/api/stats` | Total de contactos, correos únicos, teléfonos únicos, servicios y desglose por `service_origin` (incluye `gemini`) y por extractor |
 | GET | `/api/contacts` | Paginación (`page`, `page_size`), búsqueda `q` (correo/teléfono/URL), filtros `service_origin`, `batch_id`, `has`, orden `sort`/`order` |
 | GET | `/api/contacts/export?format=csv\|json` | Descarga directa con los mismos filtros |
@@ -168,11 +168,21 @@ Cuerpo que reciben los webhooks (n8n/Make/Zapier/Botpress):
 | POST | `/api/services/{id}/reset-limit` | Reiniciar cuota diaria |
 | POST | `/api/services/reset-all` | Reiniciar cuota de todos |
 | POST | `/api/services/{id}/test` | Prueba de conexión con una página de ejemplo |
+| POST | `/api/services/test-config` | Prueba una URL/clave **sin guardarla** (mismo cuerpo que crear; `service_id` opcional para reutilizar la clave guardada) |
 | DELETE | `/api/services/{id}` | Eliminar |
 | GET | `/api/logs` | Logs del backend: `since_id`, `limit`, `level=INFO,WARN,ERROR`, `category=rotation,webhook…` |
 | GET | `/api/logs/stream` | Logs en tiempo real por Server-Sent Events (`since_id`, `backlog`, `Last-Event-ID`) |
 | DELETE | `/api/logs` | Limpia el buffer de logs del backend |
 | * | `/items` | Endpoints originales del proyecto |
+
+### CORS y conexión desde el frontend
+
+El panel permite cambiar en caliente la URL base del backend (pestaña **Conexión**). Para que funcione desde cualquier puerto o equipo de la red local sin tocar la configuración:
+
+- `CORS_ORIGINS`: orígenes fijos (por defecto `localhost`/`127.0.0.1` en los puertos 5173 y 4173).
+- `CORS_ORIGIN_REGEX`: además acepta, en cualquier puerto, `localhost`, `127.0.0.1`, `[::1]`, redes privadas `10.x`, `172.16-31.x`, `192.168.x` y nombres `*.local`. Vacío lo desactiva.
+- `CORS_ALLOW_ALL=true`: acepta cualquier origen (frontend publicado en otro dominio o túnel).
+- Se expone `Content-Disposition` (nombre del archivo exportado) y se responde a la verificación *Private Network Access* de Chrome.
 
 Si defines `ADMIN_API_KEY`, todas las rutas `/api/*` excepto `health`, `meta`, `webhook/ingest`, `webhook/schema` y `webhook/openapi.json` exigen `X-Admin-Key` (o `Authorization: Bearer`).
 

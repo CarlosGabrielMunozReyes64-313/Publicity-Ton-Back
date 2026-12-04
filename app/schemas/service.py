@@ -47,6 +47,13 @@ class ServiceCreate(ServiceBase):
         return _clean_optional(value) if isinstance(value, str) or value is None else value
 
 
+class ServiceTestConfig(ServiceCreate):
+    """Configuración a probar sin guardarla. Con `service_id` se reutiliza la clave guardada."""
+
+    name: str = Field(default="Prueba de conexión", min_length=1, max_length=120)
+    service_id: int | None = Field(default=None, description="Servicio existente cuya api_key se reutiliza si no se envía")
+
+
 class ServiceUpdate(BaseModel):
     """Actualización parcial. `api_key`: omitido/null = conservar, "" = borrar."""
 
@@ -90,7 +97,7 @@ class ServiceOut(BaseModel):
 
 class ServiceTestResult(BaseModel):
     ok: bool
-    service_id: int
+    service_id: int | None
     service_type: ServiceType
     status: Literal["ok", "delegated", "exhausted", "error"]
     message: str

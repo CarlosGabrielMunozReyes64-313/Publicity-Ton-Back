@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -43,6 +44,14 @@ async def lifespan(_app: FastAPI):
     logger.info("Webhook listo en POST /api/webhook/ingest (%d clave(s) válidas)", len(keys))
     if settings.admin_api_key:
         logger.info("Protección de administración activa (X-Admin-Key)")
+    if settings.cors_allow_all:
+        logger.warning("CORS abierto a cualquier origen (CORS_ALLOW_ALL=true)")
+    else:
+        logger.info(
+            "CORS: %s%s",
+            ", ".join(settings.cors_origins) or "sin orígenes fijos",
+            " + orígenes locales/LAN de desarrollo" if settings.cors_origin_regex else "",
+        )
     yield
     logger.info("Servidor detenido")
     logbus.close_subscribers()
@@ -106,14 +115,56 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+class PrivateNetworkAccessMiddleware:
+    """Responde a la verificación de Chrome "Private Network Access".
+
+    Si el panel se abre desde otro origen (por ejemplo un túnel o una IP de la LAN) y llama a un
+    backend local, el navegador envía `Access-Control-Request-Private-Network: true` en la
+    petición preliminar; sin esta cabecera de respuesta la conexión se bloquea.
+    """
+
+    def __init__(self, app) -> None:  # type: ignore[no-untyped-def]
+        self.app = app
+
+    async def __call__(self, scope, receive, send):  # type: ignore[no-untyped-def]
+        if scope["type"] != "http" or scope["method"] != "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+        wants_pna = any(
+            name == b"access-control-request-private-network" for name, _ in scope.get("headers", [])
+        )
+        if not wants_pna:
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message):  # type: ignore[no-untyped-def]
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.append((b"access-control-allow-private-network", b"true"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+# Starlette reciente admite Private Network Access de forma nativa; en versiones anteriores
+# se añade la cabecera con PrivateNetworkAccessMiddleware.
+_NATIVE_PNA = "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters
+
 app.add_middleware(RequestLogMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origins,
+    allow_origins=["*"] if settings.cors_allow_all else settings.cors_origins,
+    allow_origin_regex=None if settings.cors_allow_all else settings.cors_origin_regex,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
+    max_age=600,
+    **({"allow_private_network": True} if _NATIVE_PNA else {}),
 )
+if not _NATIVE_PNA:
+    app.add_middleware(PrivateNetworkAccessMiddleware)
 
 # Rutas existentes (se mantienen)
 app.include_router(items.router)

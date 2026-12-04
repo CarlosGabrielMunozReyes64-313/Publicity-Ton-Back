@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
@@ -24,6 +25,7 @@ from app.schemas.service import (
     BulkResetResult,
     ServiceCreate,
     ServiceOut,
+    ServiceTestConfig,
     ServiceTestResult,
     ServiceToggle,
     ServiceUpdate,
@@ -57,6 +59,13 @@ def _effective_endpoint(svc: AgentService) -> str | None:
         base = svc.endpoint_url.rstrip("/")
         return base if base.endswith("/chat/completions") else base + "/chat/completions"
     return svc.endpoint_url
+
+
+def _effective_endpoint_for(snapshot: ServiceSnapshot) -> str | None:
+    probe = AgentService(
+        service_type=snapshot.service_type, endpoint_url=snapshot.endpoint_url, model_name=snapshot.model_name
+    )
+    return _effective_endpoint(probe)
 
 
 def to_out(svc: AgentService) -> ServiceOut:
@@ -217,31 +226,33 @@ def reset_limit(service_id: int, db: Session = Depends(get_db)) -> ServiceOut:
     return to_out(svc)
 
 
-@router.post("/{service_id}/test", response_model=ServiceTestResult, summary="Prueba la conexión del servicio")
-async def test_service(service_id: int, db: Session = Depends(get_db)) -> ServiceTestResult:
-    svc = _get_or_404(db, service_id)
-    snapshot = _snapshot(svc)
-    task = ExtractionTask(
-        url="https://publicity-ton.local/prueba",
-        title="Página de prueba Publicity-Ton",
-        content=(
-            "Empresa Demo S.A.S. · Contáctanos: ventas@empresa-demo.com · Tel. +57 300 123 4567 · "
-            "Soporte técnico: soporte@empresa-demo.com · Publicado el 2024-05-12 · Precio $1.250.000"
-        ),
-        candidate_emails=["ventas@empresa-demo.com", "soporte@empresa-demo.com"],
-        candidate_phones=["+573001234567"],
-        job_id="test",
-        batch_id="test",
-        task_id="test",
-        is_test=True,
-    )
+_SAMPLE_TASK = dict(
+    url="https://publicity-ton.local/prueba",
+    title="Página de prueba Publicity-Ton",
+    content=(
+        "Empresa Demo S.A.S. · Contáctanos: ventas@empresa-demo.com · Tel. +57 300 123 4567 · "
+        "Soporte técnico: soporte@empresa-demo.com · Publicado el 2024-05-12 · Precio $1.250.000"
+    ),
+    candidate_emails=["ventas@empresa-demo.com", "soporte@empresa-demo.com"],
+    candidate_phones=["+573001234567"],
+    job_id="test",
+    batch_id="test",
+    task_id="test",
+    is_test=True,
+)
+
+
+async def _run_test(snapshot: ServiceSnapshot, service_id: int | None) -> ServiceTestResult:
+    """Ejecuta el proveedor con una página de ejemplo y resume el resultado."""
+    task = ExtractionTask(**_SAMPLE_TASK)
+    started = time.perf_counter()
     async with build_ai_client() as client:
         try:
             result = await run_provider(client, snapshot, task)
-            outcome = ServiceTestResult(
+            return ServiceTestResult(
                 ok=True,
-                service_id=svc.id,
-                service_type=svc.service_type,  # type: ignore[arg-type]
+                service_id=service_id,
+                service_type=snapshot.service_type,  # type: ignore[arg-type]
                 status="delegated" if result.delegated else "ok",
                 message=(
                     "Webhook aceptado: el flujo devolverá los contactos de forma asíncrona"
@@ -252,16 +263,54 @@ async def test_service(service_id: int, db: Session = Depends(get_db)) -> Servic
                 contacts=result.contacts[:20],
                 raw_preview=result.raw_preview,
             )
-        except ServiceExhaustedError as exc:
-            outcome = ServiceTestResult(
-                ok=False, service_id=svc.id, service_type=svc.service_type,  # type: ignore[arg-type]
-                status="exhausted", message=str(exc)[:500], latency_ms=0, contacts=[],
-            )
         except ProviderError as exc:
-            outcome = ServiceTestResult(
-                ok=False, service_id=svc.id, service_type=svc.service_type,  # type: ignore[arg-type]
-                status="error", message=str(exc)[:500], latency_ms=0, contacts=[],
+            return ServiceTestResult(
+                ok=False,
+                service_id=service_id,
+                service_type=snapshot.service_type,  # type: ignore[arg-type]
+                status="exhausted" if isinstance(exc, ServiceExhaustedError) else "error",
+                message=str(exc)[:500],
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                contacts=[],
             )
+
+
+@router.post(
+    "/test-config",
+    response_model=ServiceTestResult,
+    summary="Prueba una URL/clave de servicio sin guardarla (Gemini, n8n, Dify, Make, Zapier, Coze, Botpress, OpenAI-compatible)",
+)
+async def test_service_config(body: ServiceTestConfig, db: Session = Depends(get_db)) -> ServiceTestResult:
+    api_key = body.api_key
+    if not api_key and body.service_id is not None:
+        stored = db.get(AgentService, body.service_id)
+        api_key = stored.api_key if stored else None
+    model_name = body.model_name or (settings.gemini_default_model if body.service_type == "gemini" else None)
+    _validate(body.service_type, body.endpoint_url, api_key, model_name)
+    snapshot = ServiceSnapshot(
+        id=0,
+        name=body.name,
+        service_type=body.service_type,
+        endpoint_url=body.endpoint_url,
+        api_key=api_key,
+        model_name=model_name,
+        batch_size=body.batch_size,
+        priority=body.priority,
+    )
+    outcome = await _run_test(snapshot, body.service_id)
+    log.log(
+        logging.INFO if outcome.ok else logging.WARNING,
+        "Prueba sin guardar de %s [%s] → %s: %s (%d ms) %s",
+        body.name, body.service_type, _effective_endpoint_for(snapshot) or "-", outcome.status,
+        outcome.latency_ms, outcome.message[:200],
+    )
+    return outcome
+
+
+@router.post("/{service_id}/test", response_model=ServiceTestResult, summary="Prueba la conexión del servicio")
+async def test_service(service_id: int, db: Session = Depends(get_db)) -> ServiceTestResult:
+    svc = _get_or_404(db, service_id)
+    outcome = await _run_test(_snapshot(svc), svc.id)
     svc.requests_count += 1
     svc.total_requests += 1
     svc.last_used_at = utcnow()

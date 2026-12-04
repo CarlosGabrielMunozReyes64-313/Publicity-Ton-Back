@@ -47,6 +47,17 @@ def _env_list(name: str, default: list[str]) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+DEFAULT_CORS_ORIGIN_REGEX = (
+    r"^https?://("
+    r"localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]"
+    r"|10(?:\.\d{1,3}){3}"
+    r"|192\.168(?:\.\d{1,3}){2}"
+    r"|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}"
+    r"|[a-z0-9-]+\.local"
+    r")(?::\d{1,5})?$"
+)
+
+
 @dataclass(frozen=True)
 class Settings:
     app_name: str = "Publicity-Ton"
@@ -72,6 +83,15 @@ class Settings:
             ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:4173", "http://127.0.0.1:4173"],
         )
     )
+    # Orígenes locales/dinámicos de desarrollo (cualquier puerto): localhost, 127.0.0.1, [::1],
+    # redes privadas 10.x / 172.16-31.x / 192.168.x y nombres *.local. Vacío = desactivado.
+    cors_origin_regex: str | None = field(
+        default_factory=lambda: (
+            os.getenv("CORS_ORIGIN_REGEX", DEFAULT_CORS_ORIGIN_REGEX).strip() or None
+        )
+    )
+    # Permite cualquier origen (útil si el frontend se publica en otro dominio o túnel)
+    cors_allow_all: bool = field(default_factory=lambda: _env_bool("CORS_ALLOW_ALL", False))
 
     # Motor de scraping
     default_batch_size: int = field(default_factory=lambda: _env_int("DEFAULT_BATCH_SIZE", 10))
