@@ -39,9 +39,12 @@ from app.schemas.service import (
     ServiceToggle,
     ServiceUpdate,
 )
-from app.security import mask_secret, require_admin, resolve_user
+from app.security import mask_secret, require_admin, require_panel_reader, resolve_user
 
-router = APIRouter(prefix="/api/services", tags=["services"], dependencies=[Depends(require_admin)])
+# Lectura (lista y detalle de los agentes): cualquier usuario aprobado, también viewer.
+# Lo que cambia algo, prueba servicios o exporta claves exige admin u operator (_EDIT).
+router = APIRouter(prefix="/api/services", tags=["services"], dependencies=[Depends(require_panel_reader)])
+_EDIT = [Depends(require_admin)]
 log = get_logger("services")
 
 _WEBHOOK_TYPES = {"n8n", "make", "zapier", "botpress"}
@@ -152,7 +155,7 @@ def list_services(db: Session = Depends(get_db)) -> list[ServiceOut]:
     return [to_out(r) for r in rows]
 
 
-@router.post("", response_model=ServiceOut, status_code=status.HTTP_201_CREATED, summary="Crea un servicio")
+@router.post("", dependencies=_EDIT, response_model=ServiceOut, status_code=status.HTTP_201_CREATED, summary="Crea un servicio")
 def create_service(body: ServiceCreate, db: Session = Depends(get_db)) -> ServiceOut:
     _validate(body.service_type, body.endpoint_url, body.api_key, body.model_name)
     svc = AgentService(
@@ -174,7 +177,7 @@ def create_service(body: ServiceCreate, db: Session = Depends(get_db)) -> Servic
     return to_out(svc)
 
 
-@router.post("/reset-all", response_model=BulkResetResult, summary="Reinicia la cuota diaria de todos")
+@router.post("/reset-all", dependencies=_EDIT, response_model=BulkResetResult, summary="Reinicia la cuota diaria de todos")
 def reset_all(db: Session = Depends(get_db)) -> BulkResetResult:
     rows = db.execute(select(AgentService)).scalars().all()
     for svc in rows:
@@ -229,6 +232,7 @@ def _validation_errors(service_type: str, endpoint_url, api_key, model_name) -> 
 
 @router.get(
     "/export",
+    dependencies=_EDIT,
     response_model=ServiceExport,
     summary="Exporta la configuración de todos los agentes (para copia de seguridad o para otro backend)",
 )
@@ -265,6 +269,7 @@ def export_services(
 
 @router.post(
     "/import",
+    dependencies=_EDIT,
     response_model=ServiceImportResult,
     summary="Importa la configuración de agentes de un archivo exportado (sin duplicar los existentes)",
 )
@@ -365,8 +370,8 @@ def get_service(service_id: int, db: Session = Depends(get_db)) -> ServiceOut:
     return to_out(_get_or_404(db, service_id))
 
 
-@router.put("/{service_id}", response_model=ServiceOut, summary="Edita un servicio (parcial)")
-@router.patch("/{service_id}", response_model=ServiceOut, include_in_schema=False)
+@router.put("/{service_id}", dependencies=_EDIT, response_model=ServiceOut, summary="Edita un servicio (parcial)")
+@router.patch("/{service_id}", dependencies=_EDIT, response_model=ServiceOut, include_in_schema=False)
 def update_service(service_id: int, body: ServiceUpdate, db: Session = Depends(get_db)) -> ServiceOut:
     svc = _get_or_404(db, service_id)
     data = body.model_dump(exclude_unset=True)
@@ -391,7 +396,7 @@ def update_service(service_id: int, body: ServiceUpdate, db: Session = Depends(g
     return to_out(svc)
 
 
-@router.patch("/{service_id}/toggle", response_model=ServiceOut, summary="Activa o desactiva un servicio")
+@router.patch("/{service_id}/toggle", dependencies=_EDIT, response_model=ServiceOut, summary="Activa o desactiva un servicio")
 def toggle_service(service_id: int, body: ServiceToggle | None = None, db: Session = Depends(get_db)) -> ServiceOut:
     svc = _get_or_404(db, service_id)
     svc.is_active = (not svc.is_active) if body is None or body.is_active is None else body.is_active
@@ -401,7 +406,7 @@ def toggle_service(service_id: int, body: ServiceToggle | None = None, db: Sessi
     return to_out(svc)
 
 
-@router.post("/{service_id}/reset-limit", response_model=ServiceOut, summary="Reinicia la cuota diaria")
+@router.post("/{service_id}/reset-limit", dependencies=_EDIT, response_model=ServiceOut, summary="Reinicia la cuota diaria")
 def reset_limit(service_id: int, db: Session = Depends(get_db)) -> ServiceOut:
     svc = _get_or_404(db, service_id)
     reset_service_quota(svc)
@@ -462,6 +467,7 @@ async def _run_test(snapshot: ServiceSnapshot, service_id: int | None) -> Servic
 
 @router.post(
     "/test-config",
+    dependencies=_EDIT,
     response_model=ServiceTestResult,
     summary="Prueba una URL/clave de servicio sin guardarla (Gemini, n8n, Dify, Make, Zapier, Coze, Botpress, OpenAI-compatible)",
 )
@@ -492,7 +498,7 @@ async def test_service_config(body: ServiceTestConfig, db: Session = Depends(get
     return outcome
 
 
-@router.post("/{service_id}/test", response_model=ServiceTestResult, summary="Prueba la conexión del servicio")
+@router.post("/{service_id}/test", dependencies=_EDIT, response_model=ServiceTestResult, summary="Prueba la conexión del servicio")
 async def test_service(service_id: int, db: Session = Depends(get_db)) -> ServiceTestResult:
     svc = _get_or_404(db, service_id)
     outcome = await _run_test(_snapshot(svc), svc.id)
@@ -510,7 +516,7 @@ async def test_service(service_id: int, db: Session = Depends(get_db)) -> Servic
     return outcome
 
 
-@router.delete("/{service_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Elimina un servicio")
+@router.delete("/{service_id}", dependencies=_EDIT, status_code=status.HTTP_204_NO_CONTENT, summary="Elimina un servicio")
 def delete_service(service_id: int, db: Session = Depends(get_db)) -> Response:
     svc = _get_or_404(db, service_id)
     name = svc.name

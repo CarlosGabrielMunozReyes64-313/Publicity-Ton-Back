@@ -4,6 +4,7 @@
 - Panel/API de administración (scraper, servicios, terminal): opcional. Si se define
   `ADMIN_API_KEY`, esas rutas exigen `X-Admin-Key` o `Authorization: Bearer <clave>`; también
   aceptan el token de sesión de un usuario aprobado con rol admin u operator.
+  La lista de servicios (agentes IA) también la puede leer un usuario aprobado con rol viewer.
   El stream SSE de la terminal (EventSource no admite cabeceras) acepta también `?admin_key=`.
 - Usuarios registrados (rutas /api/auth, /api/users, /api/company-contacts, /api/optout):
   `Authorization: Bearer <token de /api/auth/login>`. Solo pasan las cuentas con
@@ -64,10 +65,12 @@ def require_webhook_key(
     return x_api_key
 
 
-def require_admin(
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
-    authorization: str | None = Header(default=None),
-    admin_key: str | None = Query(default=None, include_in_schema=False),
+def _panel_access(
+    x_admin_key: str | None,
+    authorization: str | None,
+    admin_key: str | None,
+    roles: frozenset[UserRole],
+    forbidden_message: str,
 ) -> None:
     if not settings.admin_api_key:
         return
@@ -79,17 +82,38 @@ def require_admin(
     if _matches(token, [settings.admin_api_key]):
         return
     if token and looks_like_jwt(token):
-        # Usuario registrado: debe estar aprobado, activo y ser admin u operator
+        # Usuario registrado: debe estar aprobado, activo y tener uno de los roles permitidos
         with SessionLocal() as db:
             user = resolve_user(db, token)
-        if user.role in (UserRole.ADMIN, UserRole.OPERATOR):
+        if user.role in roles:
             return
-        raise api_error(status.HTTP_403_FORBIDDEN, "FORBIDDEN_ROLE", "Tu rol no permite usar el panel de scraping")
+        raise api_error(status.HTTP_403_FORBIDDEN, "FORBIDDEN_ROLE", forbidden_message)
     raise HTTPException(
         status.HTTP_401_UNAUTHORIZED,
         detail="Clave de administración requerida (X-Admin-Key)",
         headers=_CHALLENGE,
     )
+
+
+_PANEL_EDITORS = frozenset({UserRole.ADMIN, UserRole.OPERATOR})
+_PANEL_READERS = frozenset({UserRole.ADMIN, UserRole.OPERATOR, UserRole.VIEWER})
+
+
+def require_admin(
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None),
+    admin_key: str | None = Query(default=None, include_in_schema=False),
+) -> None:
+    """Panel completo: clave de administración o usuario aprobado con rol admin u operator."""
+    _panel_access(x_admin_key, authorization, admin_key, _PANEL_EDITORS, "Tu rol no permite usar el panel de scraping")
+
+
+def require_panel_reader(
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None),
+) -> None:
+    """Solo lectura (lista de servicios y agentes IA): cualquier usuario aprobado y activo, también viewer."""
+    _panel_access(x_admin_key, authorization, None, _PANEL_READERS, "Tu cuenta no tiene acceso al panel")
 
 
 def mask_secret(value: str | None) -> str | None:

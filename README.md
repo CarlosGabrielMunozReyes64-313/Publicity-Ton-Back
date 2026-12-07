@@ -199,16 +199,16 @@ Cuerpo que reciben los webhooks (n8n/Make/Zapier/Botpress):
 | POST | `/api/webhook/rotate-key` | Regenera la clave (si no viene de `WEBHOOK_API_KEY`) |
 | GET | `/api/webhook/schema` | JSON Schema del payload (público) |
 | GET | `/api/webhook/openapi.json` | OpenAPI del webhook para importarlo como herramienta/acción (Dify, Coze, Vertex AI, GPTs…) |
-| GET | `/api/services` | Lista en orden de turno |
+| GET | `/api/services` | Lista en orden de turno. La puede leer **cualquier usuario aprobado** (también viewer); el resto de rutas de servicios exige admin u operator |
 | POST | `/api/services` | Crear |
-| GET/PUT | `/api/services/{id}` | Ver / editar (parcial; `api_key` vacía = borrar, omitida = conservar) |
+| GET/PUT | `/api/services/{id}` | Ver (cualquier usuario aprobado) / editar (parcial; `api_key` vacía = borrar, omitida = conservar) |
 | PATCH | `/api/services/{id}/toggle` | Activar/desactivar (`{"is_active": bool}` opcional) |
 | POST | `/api/services/{id}/reset-limit` | Reiniciar cuota diaria |
 | POST | `/api/services/reset-all` | Reiniciar cuota de todos |
 | POST | `/api/services/{id}/test` | Prueba de conexión con una página de ejemplo |
 | POST | `/api/services/test-config` | Prueba una URL/clave **sin guardarla** (mismo cuerpo que crear; `service_id` opcional para reutilizar la clave guardada) |
 | DELETE | `/api/services/{id}` | Eliminar |
-| GET | `/api/services/export` | Exporta la configuración de todos los agentes (`?include_keys=false` para omitir las claves). Solo admin |
+| GET | `/api/services/export` | Exporta la configuración de todos los agentes (`?include_keys=false` para omitir las claves). Admin u operator |
 | POST | `/api/services/import` | Importa un archivo exportado: `mode=merge` (crea/actualiza sin duplicar) o `replace` (además elimina los que no están); `dry_run=true` = vista previa. Todo o nada |
 | GET | `/api/logs` | Logs del backend: `since_id`, `limit`, `level=INFO,WARN,ERROR`, `category=rotation,webhook,crm,audit…` |
 | GET | `/api/logs/stream` | Logs en tiempo real por Server-Sent Events (`since_id`, `backlog`, `Last-Event-ID`) |
@@ -307,7 +307,10 @@ Guía completa: [`docs/POSTGRES_RAILWAY.md`](docs/POSTGRES_RAILWAY.md).
   marcan como `unsubscribed` cualquier contacto que coincida.
 - En Railway: `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `AUTH_JWT_SECRET`, `ADMIN_API_KEY` y Pre-Deploy
   Command `python -m app.cli db-init`. En local sigue funcionando con SQLite.
-- Primer admin: `python -m app.cli create-admin --email tu@correo.co --name "Tu nombre"`.
+- Primer admin: desde el panel (pantalla de inicio → «Crear la cuenta de administrador», pide la
+  `ADMIN_API_KEY`) o con `python -m app.cli create-admin --email tu@correo.co --name "Tu nombre"`.
+- Permisos del panel: **viewer** solo ve la lista de servicios (agentes IA); **operator** usa todo el
+  panel; **admin** además aprueba solicitudes y gestiona usuarios.
 - Módulo CRM: los mismos datos se gestionan también con el contrato del antiguo CRM en `/api/crm/*`
   (ver [`docs/CRM.md`](docs/CRM.md)). `python -m app.cli crm-import --from-url …` trae los datos de
   una base del CRM anterior.
