@@ -86,3 +86,32 @@ class OptoutSource(str, Enum):
     IMPORT = "import"  # lista importada (CSV/JSON)
     FUTURE_EMAIL_UNSUBSCRIBE = "future_email_unsubscribe"  # enlace de baja de un correo publicitario
     WEBHOOK = "webhook"  # n8n, proveedor de correo u otro sistema externo
+
+
+# --------------------------------------------------------------------------- #
+# Módulo CRM integrado (valores del antiguo microservicio Publicity-Ton-CRM)
+# --------------------------------------------------------------------------- #
+class LeadSource(str, Enum):
+    """Origen de un contacto empresarial (company_contacts.lead_source)."""
+
+    MANUAL = "MANUAL"
+    WEB_FORM = "WEB_FORM"
+    CSV_IMPORT = "CSV_IMPORT"
+    SCRAPING = "SCRAPING"
+    API = "API"
+    REFERRAL = "REFERRAL"
+    EVENT = "EVENT"
+    OTHER = "OTHER"
+
+
+class DeclineReason(str, Enum):
+    """Motivo codificado de una baja (optout.excluded_contacts.decline_reason)."""
+
+    NO_INTERESA = "NO_INTERESA"
+    CORREO_INCORRECTO = "CORREO_INCORRECTO"
+    SPAM = "SPAM"
+    OTRO = "OTRO"
+
+
+# Motivo por el que la ingesta (webhook o scraper) bloqueó un contacto
+SuppressionMatch = Literal["email", "phone", "company_domain"]

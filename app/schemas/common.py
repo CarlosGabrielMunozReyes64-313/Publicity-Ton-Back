@@ -53,6 +53,22 @@ def _country(value: str | None) -> str | None:
     return code
 
 
+def _tags(value: object) -> list[str] | None:
+    """Etiquetas del CRM: minúsculas, sin espacios a los lados, sin repetir, ordenadas (máx. 50)."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = [part for part in re.split(r"[,;]", value)]
+    if not isinstance(value, (list, tuple, set)):
+        raise ValueError("tags debe ser una lista de textos")
+    cleaned = sorted({str(item).strip().lower() for item in value if str(item).strip()})
+    if len(cleaned) > 50:
+        raise ValueError("Máximo 50 etiquetas")
+    if any(len(tag) > 60 for tag in cleaned):
+        raise ValueError("Cada etiqueta puede tener máximo 60 caracteres")
+    return cleaned
+
+
 # Texto opcional: '' o espacios → None
 OptionalText = Annotated[str | None, BeforeValidator(_strip_or_none)]
 # Correo obligatorio, normalizado en minúsculas
@@ -61,6 +77,7 @@ OptionalEmail = Annotated[str | None, BeforeValidator(_strip_or_none), AfterVali
 Phone = Annotated[str | None, BeforeValidator(_strip_or_none), AfterValidator(_phone)]
 Website = Annotated[str | None, BeforeValidator(_strip_or_none), AfterValidator(_website)]
 CountryCode = Annotated[str | None, BeforeValidator(_strip_or_none), AfterValidator(_country)]
+Tags = Annotated[list[str] | None, BeforeValidator(_tags)]
 
 
 class Message(BaseModel):

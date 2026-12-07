@@ -58,6 +58,13 @@ def meta() -> dict:
             "db_triggers": describe_layout()["db_triggers"],
         },
         "optout": {"public_unsubscribe_enabled": settings.optout_public_unsubscribe_enabled},
+        "crm": {
+            "enabled": True,
+            "prefix": "/api/crm",
+            "enforce_on_ingest": settings.optout_enforce_on_ingest,
+            "block_company_domains": settings.optout_block_company_domains,
+            "signed_webhook_enabled": bool(settings.suppression_webhook_secret),
+        },
         "origins": list(SERVICE_ORIGINS),
         "webhook_origins": list(WEBHOOK_ORIGINS),
         "service_types": list(SERVICE_TYPES),

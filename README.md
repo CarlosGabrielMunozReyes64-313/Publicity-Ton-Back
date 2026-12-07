@@ -7,6 +7,14 @@ Dos fuentes alimentan la misma base:
 1. **Motor interno de scraping con rotación de 10 en 10** (`ScraperOrchestrator`): carga listas de URLs desde la UI y las procesa en lotes de 10 tareas concurrentes por servicio/agente (Gemini, n8n, Dify, Make, Zapier, Coze, Botpress u OpenAI-compatible), con rotación automática ante `429`, `401/403` o fallos repetidos.
 2. **Webhook receptor** `POST /api/webhook/ingest` (cabecera `X-API-Key`) para agentes externos: **n8n, Dify, Make, Zapier, Coze, Botpress y Gemini**.
 
+Incluye el **módulo CRM integrado** (`app/crm/`, rutas `/api/crm/*`). Antes era el microservicio
+Node/Prisma *Publicity-Ton-CRM*. Aporta usuarios con aprobación de admin, contactos empresariales
+y la lista de supresión (*opt-out*) con sus tres modos de baja. También añade elegibilidad
+publicitaria y una bitácora de auditoría.
+**Las dos fuentes de arriba consultan la lista de exclusión**: no guardan correos ni teléfonos que
+pidieron no ser contactados, ni datos de empresas que se dieron de baja por NIT.
+Guía completa: [`docs/CRM.md`](docs/CRM.md).
+
 ---
 
 ## Puesta en marcha
@@ -49,6 +57,18 @@ Publicity-Ton-Back/
 │   ├── models.py            # contacts, agent_services, app_users, company_contacts
 │   ├── models_optout.py     # optout.excluded_contacts (lista de exclusión, base declarativa propia)
 │   ├── security.py          # X-API-Key (webhook), X-Admin-Key opcional y sesiones de usuario (Bearer)
+│   ├── crm/                 # Módulo CRM integrado (antes microservicio Node/Prisma)
+│   │   ├── context.py       # IP, User-Agent y X-Request-ID de la petición + cabeceras de seguridad
+│   │   ├── audit.py         # Bitácora audit_events (solo inserción) + logs "audit"
+│   │   ├── suppression.py   # Índice de exclusión: correo, teléfono y dominio de empresas dadas de baja por NIT
+│   │   ├── guard.py         # Filtro que usan el webhook de ingesta y el scraper (falla cerrada)
+│   │   ├── flags.py         # Marca/desmarca/borra contactos recolectados que están excluidos
+│   │   ├── marketing.py     # getMarketingEligibility / canSendMarketingEmail / filterSendableEmails
+│   │   ├── signatures.py    # Firma HMAC del webhook de bajas (X-Signature)
+│   │   ├── compat.py        # Formato JSON del antiguo CRM (camelCase, roles en mayúsculas)
+│   │   ├── errors.py        # Errores {"error": {...}} en las rutas del CRM
+│   │   ├── migrate.py       # crm-import: trae los datos de una base del antiguo CRM
+│   │   └── routers/         # /api/crm/* + alias /api/suppressions/*, /api/admin/users/*
 │   ├── core/
 │   │   ├── normalizer.py    # Normalización de correos, teléfonos y URLs
 │   │   ├── extractor.py     # BeautifulSoup4 + regex (mailto, tel, wa.me, Cloudflare, ofuscados)
@@ -79,9 +99,12 @@ Publicity-Ton-Back/
 │   │   ├── company_contacts.py  # CRUD /api/company-contacts
 │   │   └── optout.py        # /api/optout: registro, check, import, webhook, enlace de baja
 │   └── schemas/             # Modelos Pydantic v2
-├── sql/postgres_schema.sql  # Esquema PostgreSQL idempotente (tablas, índices, triggers)
-├── docs/POSTGRES_RAILWAY.md # Arquitectura y despliegue en Railway
+├── sql/postgres_schema.sql  # Esquema PostgreSQL idempotente (tablas, índices, triggers, reglas del CRM)
+├── docs/POSTGRES_RAILWAY.md # Arquitectura y despliegue en Railway (configuración exacta del proyecto)
+├── docs/CRM.md              # Módulo CRM integrado: datos, cumplimiento, rutas, migración
 ├── tests/                   # pytest (SQLite o PostgreSQL con TEST_DATABASE_URL)
+├── Procfile                 # Comando de arranque para Railpack (Railway)
+├── .python-version          # Python 3.13
 ├── requirements.txt
 ├── requirements-dev.txt
 └── .env.example
@@ -185,10 +208,12 @@ Cuerpo que reciben los webhooks (n8n/Make/Zapier/Botpress):
 | POST | `/api/services/{id}/test` | Prueba de conexión con una página de ejemplo |
 | POST | `/api/services/test-config` | Prueba una URL/clave **sin guardarla** (mismo cuerpo que crear; `service_id` opcional para reutilizar la clave guardada) |
 | DELETE | `/api/services/{id}` | Eliminar |
-| GET | `/api/logs` | Logs del backend: `since_id`, `limit`, `level=INFO,WARN,ERROR`, `category=rotation,webhook…` |
+| GET | `/api/logs` | Logs del backend: `since_id`, `limit`, `level=INFO,WARN,ERROR`, `category=rotation,webhook,crm,audit…` |
 | GET | `/api/logs/stream` | Logs en tiempo real por Server-Sent Events (`since_id`, `backlog`, `Last-Event-ID`) |
 | DELETE | `/api/logs` | Limpia el buffer de logs del backend |
 | * | `/items` | Endpoints originales del proyecto |
+| * | `/api/crm/*` | Módulo CRM: `auth`, `admin/users`, `suppressions` (decline, import, check), `eligibility`, `compliance`, `audit`, `summary` (ver [`docs/CRM.md`](docs/CRM.md)) |
+| * | `/api/suppressions/*`, `/api/admin/users/*` | Alias con las rutas originales del microservicio CRM |
 
 ### CORS y conexión desde el frontend
 
@@ -217,6 +242,8 @@ Todo lo que ocurre en el servidor se guarda en un buffer circular en memoria (`L
 | `webhook` | Cada ingesta en `/api/webhook/ingest` (recibidos, válidos, nuevos, duplicados) y claves rechazadas |
 | `services` | Alta, edición, activación, pruebas y reinicio de cuotas |
 | `contacts` | Exportaciones y eliminaciones |
+| `crm` | Módulo CRM: contactos bloqueados por la lista de exclusión (webhook y scraper), URLs omitidas, bajas y re-sincronizaciones |
+| `audit` | Cada evento guardado en la bitácora `audit_events` (aprobaciones, roles, bajas, importaciones, bloqueos) |
 
 Formato de cada entrada:
 
@@ -250,8 +277,13 @@ curl -X POST http://127.0.0.1:8000/api/webhook/ingest \
 Respuesta:
 
 ```json
-{"status": "ok", "service_origin": "gemini", "batch_id": "lote-001", "received": 2, "valid": 2, "invalid": 0, "saved": 2, "ignored_duplicates": 0, "dry_run": false}
+{"status": "ok", "service_origin": "gemini", "batch_id": "lote-001", "received": 2, "valid": 2, "invalid": 0, "saved": 2, "ignored_duplicates": 0, "suppressed": 0, "suppressed_by_reason": {}, "dry_run": false}
 ```
+
+`suppressed` cuenta los contactos que **no se guardaron** porque están en la lista de exclusión.
+`suppressed_by_reason` los separa en `email`, `phone` y `company_domain` (empresa dada de baja por NIT).
+Si la lista no responde, la ingesta devuelve `503` y no guarda nada.
+Para consultar antes de enviar: `POST /api/crm/compliance/check-contacts` (mismo formato, no guarda).
 
 Formatos aceptados (pensados para flujos no-code y salidas de LLM):
 
@@ -274,6 +306,24 @@ Guía completa: [`docs/POSTGRES_RAILWAY.md`](docs/POSTGRES_RAILWAY.md).
 - En Railway: `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `AUTH_JWT_SECRET`, `ADMIN_API_KEY` y Pre-Deploy
   Command `python -m app.cli db-init`. En local sigue funcionando con SQLite.
 - Primer admin: `python -m app.cli create-admin --email tu@correo.co --name "Tu nombre"`.
+- Módulo CRM: los mismos datos se gestionan también con el contrato del antiguo CRM en `/api/crm/*`
+  (ver [`docs/CRM.md`](docs/CRM.md)). `python -m app.cli crm-import --from-url …` trae los datos de
+  una base del CRM anterior.
+
+## Despliegue en Railway
+
+Proyecto `insightful-truth`, servicio **Publicity-Ton-Back** (configuración aplicada; detalle en
+[`docs/POSTGRES_RAILWAY.md`](docs/POSTGRES_RAILWAY.md) §3):
+
+| Ajuste | Valor |
+|---|---|
+| Start Command | `python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*" --workers 1` (igual que el `Procfile`) |
+| Pre-Deploy Command | `python -m app.cli db-init` |
+| Healthcheck | `/api/health` (120 s) |
+| Dominio | `https://publicity-ton-back-production.up.railway.app` |
+| Base de datos | `DATABASE_URL=${{Postgres.DATABASE_URL}}` (red privada) |
+
+Un solo worker: el orquestador guarda el trabajo en memoria.
 
 ---
 

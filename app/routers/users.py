@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.core import accounts
 from app.core.errors import api_error
 from app.core.passwords import generate_temporary_password, hash_password, password_problems
+from app.crm.audit import Actor, add_event
 from app.database import get_db
 from app.models import AppUser
 from app.schemas.user import ApproveIn, UserCreate, UserOut, UserPage, UserUpdate, UserWithPassword
@@ -101,6 +102,12 @@ def create_user(
     )
     db.add(user)
     try:
+        db.flush()
+        add_event(
+            db, "user.create", actor=Actor.user(admin), entity_type="user", entity_id=user.id,
+            summary=f"Cuenta creada y aprobada: {user.email} ({user.role.value})",
+            details={"email": user.email, "role": user.role.value, "temporary_password": password is temporary},
+        )
         db.commit()
     except IntegrityError as exc:
         db.rollback()

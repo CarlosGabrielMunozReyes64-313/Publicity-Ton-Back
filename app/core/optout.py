@@ -12,6 +12,11 @@ Funciones principales
 Con ambos bloques en la misma base PostgreSQL, los triggers de `sql/postgres_schema.sql`
 ya marcan los contactos; la propagación de Python es entonces una segunda red de seguridad
 (no cambia nada). Con bases separadas o SQLite, es la que hace el trabajo.
+
+Módulo CRM integrado: cada baja guarda además el motivo codificado (`decline_reason`), la IP y el
+User-Agent (prueba legal), el contacto enlazado y un teléfono opcional; invalida la caché de
+dominios bloqueados, marca los contactos recolectados afectados (`contacts.suppressed_at`) y deja
+un evento en la bitácora de auditoría.
 """
 
 from __future__ import annotations
@@ -28,10 +33,15 @@ from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.constants import MarketingStatus, OptoutSource
+from app.constants import DeclineReason, MarketingStatus, OptoutSource
 from app.core.logbus import get_logger
 from app.core.nit import NitError, nit_base
 from app.core.normalizer import normalize_email
+from app.crm import audit
+from app.crm.audit import Actor
+from app.crm.context import current_request
+from app.crm.flags import flag_matching
+from app.crm.suppression import index_from_rows, invalidate_cache, normalize_optout_phone, phone_key
 from app.database import optout_session, triggers_link_blocks
 from app.models import CompanyContact
 from app.models_optout import ExcludedContact
@@ -54,6 +64,47 @@ def clean_optout_nit(raw: object) -> str | None:
     if not (3 <= len(value) <= 20) or not all(ch.isalnum() or ch == "-" for ch in value):
         raise NitError("NIT inválido: usa números (y letras o guiones si es extranjero), de 3 a 20 caracteres")
     return value
+
+
+DECLINE_REASONS: tuple[str, ...] = tuple(reason.value for reason in DeclineReason)
+
+
+def clean_decline_reason(raw: object) -> str | None:
+    """Motivo codificado del CRM (NO_INTERESA, CORREO_INCORRECTO, SPAM, OTRO). Lanza ValueError."""
+    if raw is None:
+        return None
+    value = str(raw).strip().upper().replace(" ", "_")
+    if not value:
+        return None
+    if value not in DECLINE_REASONS:
+        raise ValueError(f"decline_reason inválido: usa {', '.join(DECLINE_REASONS)}")
+    return value
+
+
+def _reason_code_from_text(reason: str | None) -> str | None:
+    """Si el motivo libre es exactamente un código del CRM, se guarda también como código."""
+    if not reason:
+        return None
+    candidate = reason.strip().upper().replace(" ", "_")
+    return candidate if candidate in DECLINE_REASONS else None
+
+
+def find_company_contact_id(db: Session, email: str | None) -> uuid.UUID | None:
+    if not email:
+        return None
+    return db.scalar(
+        select(CompanyContact.id)
+        .where(CompanyContact.corporate_email == email)
+        .order_by(CompanyContact.created_at)
+        .limit(1)
+    )
+
+
+def after_exclusions_changed(db: Session, rows: Iterable[tuple[str | None, str | None, str | None]]) -> int:
+    """Tras registrar bajas: invalida la caché de dominios y marca los contactos recolectados."""
+    invalidate_cache()
+    index = index_from_rows(rows, db)
+    return flag_matching(db, index)
 
 
 # --------------------------------------------------------------------------- #
@@ -216,6 +267,7 @@ class RegistrationResult:
     exclusion: ExcludedContact
     created: bool
     contacts_affected: int  # contactos empresariales con ese correo/NIT (ya quedan 'unsubscribed')
+    scraped_contacts_flagged: int = 0  # contactos recolectados (scraper/webhook) marcados como excluidos
 
 
 def register_exclusion(
@@ -230,12 +282,31 @@ def register_exclusion(
     declined_at: datetime | None = None,
     notes: str | None = None,
     registered_by: uuid.UUID | None = None,
+    phone: str | None = None,
+    decline_reason: str | None = None,
+    contact_id: uuid.UUID | None = None,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+    capture_request: bool = True,
+    actor: Actor | None = None,
 ) -> RegistrationResult:
-    """Registra una baja. Si el correo ya estaba excluido, no duplica y devuelve el registro previo."""
+    """Registra una baja. Si el correo ya estaba excluido, no duplica y devuelve el registro previo.
+
+    Idempotente como en el CRM: la fecha, el origen y el motivo originales se conservan (valor
+    probatorio). Solo se completa el teléfono si la baja previa no lo tenía.
+    `capture_request=True` guarda la IP y el User-Agent de la petición en curso.
+    """
     normalized = normalize_email(email)
     if normalized is None:
         raise ValueError("Correo inválido")
     clean_nit = clean_optout_nit(nit)
+    clean_phone = normalize_optout_phone(phone)
+    code = clean_decline_reason(decline_reason) or _reason_code_from_text(reason)
+    if capture_request and (ip_address is None or user_agent is None):
+        meta = current_request()
+        if meta is not None:
+            ip_address = ip_address or meta.ip
+            user_agent = user_agent or meta.user_agent
 
     existing = odb.scalar(select(ExcludedContact).where(ExcludedContact.email == normalized))
     created = False
@@ -249,6 +320,12 @@ def register_exclusion(
             declined_at=declined_at or datetime.now(timezone.utc),
             notes=notes,
             registered_by=registered_by,
+            decline_reason=code,
+            phone=clean_phone,
+            phone_key=phone_key(clean_phone),
+            contact_id=contact_id or find_company_contact_id(db, normalized),
+            ip_address=(ip_address or None) and ip_address[:45],
+            user_agent=(user_agent or None) and user_agent[:512],
         )
         odb.add(row)
         try:
@@ -259,8 +336,13 @@ def register_exclusion(
             existing = odb.scalar(select(ExcludedContact).where(ExcludedContact.email == normalized))
             if existing is None:  # pragma: no cover - otra restricción
                 raise
+    elif clean_phone and not existing.phone:
+        existing.phone = clean_phone
+        existing.phone_key = phone_key(clean_phone)
+        odb.commit()
     propagate_to_contacts(db, [normalized], [existing.nit])
     matching = count_matching_contacts(db, normalized, existing.nit)
+    flagged = after_exclusions_changed(db, [(existing.email, existing.phone, existing.nit)])
     if created:
         log.info(
             "Exclusión registrada: %s%s (origen %s) · %d contacto(s) afectados",
@@ -269,7 +351,24 @@ def register_exclusion(
             existing.source.value,
             matching,
         )
-    return RegistrationResult(existing, created, matching)
+        audit.record_now(
+            "suppression.create",
+            actor=actor or Actor.system(),
+            entity_type="suppression",
+            entity_id=existing.id,
+            summary=f"Baja de {normalized}" + (f" (NIT {existing.nit}: toda la empresa)" if existing.nit else ""),
+            details={
+                "email": normalized,
+                "nit": existing.nit,
+                "phone": existing.phone,
+                "source": existing.source.value,
+                "decline_reason": existing.decline_reason,
+                "campaign_ref": existing.campaign_ref,
+                "company_contacts_affected": matching,
+                "scraped_contacts_flagged": flagged,
+            },
+        )
+    return RegistrationResult(existing, created, matching, flagged)
 
 
 # --------------------------------------------------------------------------- #
@@ -282,6 +381,9 @@ _COLUMN_ALIASES = {
     "campaign_ref": "campaign_ref", "campaign": "campaign_ref", "campana": "campaign_ref", "campaña": "campaign_ref",
     "declined_at": "declined_at", "fecha": "declined_at", "fecha_baja": "declined_at", "date": "declined_at",
     "notes": "notes", "notas": "notes", "observaciones": "notes",
+    "phone": "phone", "telefono": "phone", "teléfono": "phone", "celular": "phone", "whatsapp": "phone",
+    "decline_reason": "decline_reason", "motivo_codigo": "decline_reason", "codigo_motivo": "decline_reason",
+    "campaign_reference": "campaign_ref", "declinedat": "declined_at",
 }
 
 
@@ -346,6 +448,7 @@ class ImportSummary:
     duplicates_in_file: int = 0
     invalid: list[dict[str, Any]] = field(default_factory=list)
     contacts_affected: int = 0
+    scraped_contacts_flagged: int = 0
 
 
 def import_exclusions(
@@ -355,8 +458,14 @@ def import_exclusions(
     *,
     source: OptoutSource = OptoutSource.IMPORT,
     registered_by: uuid.UUID | None = None,
+    actor: Actor | None = None,
+    capture_request: bool = False,
 ) -> ImportSummary:
+    """Carga masiva. Filas con email (obligatorio), nit, phone, reason, decline_reason,
+    campaign_ref, declined_at y notes. `capture_request=True` guarda la IP/User-Agent de la
+    petición en cada fila (útil para bajas que llegan de un sistema externo una a una)."""
     summary = ImportSummary(received=len(rows))
+    meta = current_request() if capture_request else None
     prepared: dict[str, ExcludedContact] = {}
     for index, raw in enumerate(rows, start=1):
         email = normalize_email(raw.get("email"))
@@ -369,18 +478,26 @@ def import_exclusions(
         try:
             nit = clean_optout_nit(raw.get("nit"))
             declined = _parse_declined_at(raw.get("declined_at"))
+            phone = normalize_optout_phone(raw.get("phone"))
+            reason_text = _text(raw.get("reason"), 500)
+            code = clean_decline_reason(raw.get("decline_reason")) or _reason_code_from_text(reason_text)
         except ValueError as exc:
             summary.invalid.append({"row": index, "value": email, "error": str(exc)})
             continue
         prepared[email] = ExcludedContact(
             email=email,
             nit=nit,
-            reason=_text(raw.get("reason"), 500),
+            reason=reason_text,
             source=source,
             campaign_ref=_text(raw.get("campaign_ref"), 120),
             declined_at=declined or datetime.now(timezone.utc),
             notes=_text(raw.get("notes"), 10_000),
             registered_by=registered_by,
+            decline_reason=code,
+            phone=phone,
+            phone_key=phone_key(phone),
+            ip_address=meta.ip if meta else None,
+            user_agent=meta.user_agent if meta else None,
         )
 
     emails = list(prepared)
@@ -406,9 +523,27 @@ def import_exclusions(
                     odb.rollback()
                     summary.already_excluded += 1
 
+    # Enlace con el contacto empresarial (en PostgreSQL con ambos bloques lo hace un trigger)
+    if new_rows and not triggers_link_blocks():
+        linked = 0
+        for row in new_rows:
+            if row.contact_id is None and row.id is not None:
+                contact_id = find_company_contact_id(db, row.email)
+                if contact_id is not None:
+                    row.contact_id = contact_id
+                    linked += 1
+        if linked:
+            try:
+                odb.commit()
+            except Exception:  # pragma: no cover - el enlace es informativo
+                odb.rollback()
+
     nits = [row.nit for row in prepared.values()]
     propagate_to_contacts(db, emails, nits)
     summary.contacts_affected = count_contacts_for(db, emails, nits)
+    summary.scraped_contacts_flagged = after_exclusions_changed(
+        db, [(row.email, row.phone, row.nit) for row in prepared.values()]
+    )
     log.info(
         "Importación de exclusiones (%s): %d nuevas, %d ya existían, %d inválidas · %d contacto(s) afectados",
         source.value,
@@ -417,4 +552,20 @@ def import_exclusions(
         len(summary.invalid),
         summary.contacts_affected,
     )
+    if summary.inserted:
+        audit.record_now(
+            "suppression.import",
+            actor=actor or Actor.system(),
+            entity_type="suppression",
+            summary=f"{summary.inserted} baja(s) nuevas por {source.value}",
+            details={
+                "source": source.value,
+                "received": summary.received,
+                "inserted": summary.inserted,
+                "already_excluded": summary.already_excluded,
+                "invalid": len(summary.invalid),
+                "company_contacts_affected": summary.contacts_affected,
+                "scraped_contacts_flagged": summary.scraped_contacts_flagged,
+            },
+        )
     return summary

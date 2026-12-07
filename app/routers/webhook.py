@@ -13,11 +13,15 @@ from app.constants import ORIGIN_ALIASES, WEBHOOK_ORIGINS
 from app.core.logbus import get_logger
 from app.core.normalizer import normalize_contact_dicts
 from app.core.storage import save_contacts
+from app.crm import audit
+from app.crm.audit import Actor
+from app.crm.guard import SuppressionUnavailable
 from app.schemas.webhook import IngestPayload, IngestResponse, RotateKeyResult, WebhookInfo
 from app.security import mask_secret, require_admin, require_webhook_key
 
 router = APIRouter(prefix="/api/webhook", tags=["webhook"])
 log = get_logger("webhook")
+crm_log = get_logger("crm")
 
 INGEST_PATH = "/api/webhook/ingest"
 
@@ -41,6 +45,8 @@ EXAMPLE_RESPONSE: dict[str, Any] = {
     "invalid": 0,
     "saved": 2,
     "ignored_duplicates": 1,
+    "suppressed": 0,
+    "suppressed_by_reason": {},
     "dry_run": False,
 }
 
@@ -92,19 +98,50 @@ def ingest(
     )
     raw_contacts = [c.model_dump() for c in payload.contacts]
     valid, invalid = normalize_contact_dicts(raw_contacts, payload.source_url)
-    result = save_contacts(
-        valid,
-        service_origin=origin,
-        batch_id=batch_id,
-        default_source_url=payload.source_url,
-        dry_run=payload.dry_run,
-    )
+    try:
+        result = save_contacts(
+            valid,
+            service_origin=origin,
+            batch_id=batch_id,
+            default_source_url=payload.source_url,
+            dry_run=payload.dry_run,
+        )
+    except SuppressionUnavailable as exc:
+        log.error("Ingesta %s · lote %s rechazada: la lista de exclusión no está disponible", origin, batch_id)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="La lista de exclusión no está disponible: no se guardó nada, reintenta en unos segundos",
+            headers={"Retry-After": "30"},
+        ) from exc
     log.log(
         logging.INFO if valid or not raw_contacts else logging.WARNING,
-        "%sIngesta %s · lote %s: %d recibidos, %d válidos, %d nuevos, %d duplicados, %d no válidos",
+        "%sIngesta %s · lote %s: %d recibidos, %d válidos, %d nuevos, %d duplicados, %d no válidos%s",
         "[dry_run] " if payload.dry_run else "",
         origin, batch_id, len(raw_contacts), len(valid), result.saved, result.ignored_duplicates, invalid,
+        f", {result.suppressed} bloqueados por la lista de exclusión" if result.suppressed else "",
     )
+    if result.suppressed:
+        reasons = ", ".join(f"{count} {reason}" for reason, count in sorted(result.suppressed_by_reason.items()))
+        crm_log.warning(
+            "%sIngesta %s · lote %s: %d contacto(s) bloqueados por la lista de exclusión (%s)",
+            "[dry_run] " if payload.dry_run else "", origin, batch_id, result.suppressed, reasons,
+        )
+        if not payload.dry_run:
+            audit.record_now(
+                "ingest.blocked",
+                actor=Actor.webhook_key(f"webhook {origin}"),
+                entity_type="ingest_batch",
+                entity_id=batch_id,
+                summary=f"{result.suppressed} contacto(s) de {origin} bloqueados por la lista de exclusión",
+                details={
+                    "service_origin": origin,
+                    "batch_id": batch_id,
+                    "received": len(raw_contacts),
+                    "saved": result.saved,
+                    "suppressed": result.suppressed,
+                    "by_reason": result.suppressed_by_reason,
+                },
+            )
     return IngestResponse(
         status="ok",
         service_origin=origin,
@@ -114,6 +151,8 @@ def ingest(
         invalid=invalid,
         saved=result.saved,
         ignored_duplicates=result.ignored_duplicates,
+        suppressed=result.suppressed,
+        suppressed_by_reason=result.suppressed_by_reason,
         dry_run=payload.dry_run,
     )
 

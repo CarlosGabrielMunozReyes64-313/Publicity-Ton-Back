@@ -3,8 +3,11 @@
 - Sesión de usuario: JWT HS256 (`Authorization: Bearer <token>`) con `sub` = id del usuario
   y `ver` = `app_users.token_version`. En cada petición se vuelve a leer el usuario de la base:
   si un admin lo desactiva, el token deja de servir al instante.
-- Enlace de baja publicitaria: `<payload>.<firma>` (HMAC-SHA256), sin caducidad, para el
-  futuro módulo de envío de correos (encabezado List-Unsubscribe / enlace en el pie).
+- Enlace de baja publicitaria: `<payload>.<firma>` (HMAC-SHA256) para el futuro módulo de envío
+  de correos (encabezado List-Unsubscribe / enlace en el pie). Formato v1 del módulo CRM:
+  `{"v":1,"e":correo,"c":campaña,"iat":…,"exp":…}`; caduca a los UNSUBSCRIBE_TOKEN_TTL_DAYS días
+  (0 = sin caducidad). Los enlaces del formato anterior (`{"e","c","t"}`, sin caducidad) siguen
+  siendo válidos.
 """
 
 from __future__ import annotations
@@ -91,20 +94,34 @@ def _unb64(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
 
 
-def create_unsubscribe_token(email: str, campaign_ref: str | None = None) -> str:
-    body = _b64(json.dumps({"e": email, "c": campaign_ref, "t": int(time.time())}, separators=(",", ":")).encode())
+def create_unsubscribe_token(email: str, campaign_ref: str | None = None, *, now: int | None = None) -> str:
+    issued = int(time.time()) if now is None else int(now)
+    payload: dict = {"v": 1, "e": email.strip().lower(), "c": campaign_ref, "iat": issued}
+    if settings.unsubscribe_token_ttl_days:
+        payload["exp"] = issued + settings.unsubscribe_token_ttl_days * 86400
+    body = _b64(json.dumps(payload, separators=(",", ":")).encode())
     signature = _b64(hmac.new(get_optout_token_secret(), body.encode(), hashlib.sha256).digest())
     return f"{body}.{signature}"
 
 
-def read_unsubscribe_token(token: str) -> tuple[str, str | None] | None:
-    """Devuelve (correo, campaña) si la firma es válida; None en caso contrario."""
+def read_unsubscribe_token(token: str, *, now: int | None = None) -> tuple[str, str | None] | None:
+    """Devuelve (correo, campaña) si la firma es válida y no caducó; None en caso contrario."""
     try:
         body, signature = token.strip().split(".", 1)
+        if "." in signature:
+            return None
         expected = _b64(hmac.new(get_optout_token_secret(), body.encode(), hashlib.sha256).digest())
         if not hmac.compare_digest(signature, expected):
             return None
         data = json.loads(_unb64(body))
+        if not isinstance(data, dict):
+            return None
+        if "v" in data and data.get("v") != 1:
+            return None
+        expires = data.get("exp")
+        current = int(time.time()) if now is None else int(now)
+        if expires is not None and (not isinstance(expires, int) or expires < current):
+            return None
         email = data.get("e")
         if not isinstance(email, str) or "@" not in email:
             return None

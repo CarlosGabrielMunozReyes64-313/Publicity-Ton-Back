@@ -25,6 +25,8 @@ from app.core.logbus import get_logger
 from app.core.passwords import burn_verification, hash_password, needs_rehash, password_problems, verify_password
 from app.core.ratelimit import SlidingWindowLimiter
 from app.core.tokens import create_access_token
+from app.crm import audit
+from app.crm.audit import Actor, add_event
 from app.database import get_db
 from app.models import AppUser
 from app.schemas.auth import BootstrapAdminIn, ChangePasswordIn, LoginIn, RegisterIn, RegisterOut, TokenOut
@@ -88,6 +90,13 @@ def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)) -> 
         _login_by_ip.hit(ip)
         _login_by_email.hit(payload.email)
         log.warning("Login fallido para %s desde %s", payload.email, ip)
+        audit.record_now(
+            "auth.login_failed",
+            actor=Actor("user", user.id if user else None, payload.email),
+            entity_type="user",
+            entity_id=user.id if user else None,
+            summary=f"Contraseña incorrecta para {payload.email}" if user else f"Correo sin cuenta: {payload.email}",
+        )
         raise api_error(status.HTTP_401_UNAUTHORIZED, "INVALID_CREDENTIALS", "Correo o contraseña incorrectos")
 
     # La contraseña es correcta: solo ahora se revela el estado de la cuenta
@@ -104,6 +113,7 @@ def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)) -> 
     if needs_rehash(user.password_hash):
         user.password_hash = hash_password(payload.password)
     user.last_login_at = datetime.now(timezone.utc)
+    add_event(db, "auth.login", actor=Actor.user(user), entity_type="user", entity_id=user.id, summary="Sesión iniciada")
     db.commit()
     db.refresh(user)
     log.info("Sesión iniciada: %s (%s)", user.email, user.role.value)
@@ -151,6 +161,11 @@ def register(payload: RegisterIn, request: Request, db: Session = Depends(get_db
     )
     db.add(user)
     try:
+        db.flush()
+        add_event(
+            db, "auth.access_requested", actor=Actor.user(user), entity_type="user", entity_id=user.id,
+            summary=f"Solicitud de acceso pendiente: {user.email}",
+        )
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -177,6 +192,10 @@ def change_password(
     _check_password_policy(payload.new_password, user.email)
     user.password_hash = hash_password(payload.new_password)
     user.token_version += 1  # invalida los tokens anteriores
+    add_event(
+        db, "auth.password_changed", actor=Actor.user(user), entity_type="user", entity_id=user.id,
+        summary="Contraseña cambiada (sesiones anteriores cerradas)",
+    )
     db.commit()
     db.refresh(user)
     log.info("Contraseña cambiada: %s", user.email)
@@ -209,5 +228,8 @@ def bootstrap_admin(
             "Ya existe un administrador: inicia sesión con él para crear o aprobar usuarios",
         )
     _check_password_policy(payload.password, payload.email)
-    user = accounts.create_admin(db, email=payload.email, full_name=payload.full_name.strip(), password=payload.password)
+    user = accounts.create_admin(
+        db, email=payload.email, full_name=payload.full_name.strip(), password=payload.password,
+        audit_actor=Actor.admin_key(),
+    )
     return _token_response(user)

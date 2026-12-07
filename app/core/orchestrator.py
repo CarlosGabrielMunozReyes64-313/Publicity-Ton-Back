@@ -9,6 +9,9 @@ Flujo por lote:
 4. Si el servicio responde 429 / 401 / 403 (o falla repetidamente) se marca como agotado
    (`daily_limit_reached = True`) y las URLs pendientes del lote vuelven al frente de la cola para el
    siguiente servicio disponible: no se pierde ninguna URL.
+5. Cumplimiento (módulo CRM): las URLs de empresas que se dieron de baja por NIT no se descargan
+   (estado `suppressed`) y los contactos excluidos no se guardan (`save_contacts` consulta la
+   lista de exclusión). Ambos se cuentan en el estado del trabajo y quedan en la auditoría.
 """
 
 from __future__ import annotations
@@ -40,13 +43,16 @@ from app.core.providers import (
 )
 from app.core.quota import refresh_daily_limits, today_key
 from app.core.storage import save_contacts
+from app.crm import audit
+from app.crm.audit import Actor
+from app.crm.guard import SuppressionUnavailable, url_blocked_domain
 from app.database import SessionLocal
 from app.models import AgentService
 
 _COUNTER_LOCK = threading.Lock()
 
 _LOG_LEVELS = {"info": logging.INFO, "success": logging.INFO, "warning": logging.WARNING, "error": logging.ERROR}
-_loggers = {name: get_logger(name) for name in ("orchestrator", "rotation", "fallback")}
+_loggers = {name: get_logger(name) for name in ("orchestrator", "rotation", "fallback", "crm")}
 
 REGEX_SERVICE = ServiceSnapshot(
     id=0, name="Extractor regex interno", service_type=REGEX_EXTRACTOR,
@@ -86,12 +92,13 @@ class BatchItemState:
     found: int = 0
     saved: int = 0
     duplicates: int = 0
+    suppressed: int = 0
     error: str | None = None
 
 
 @dataclass
 class UrlOutcome:
-    kind: Literal["done", "failed", "delegated", "requeue_front", "requeue_back"]
+    kind: Literal["done", "failed", "delegated", "suppressed", "requeue_front", "requeue_back"]
     item: UrlItem
 
 
@@ -116,6 +123,9 @@ class JobState:
     contacts_found: int = 0
     saved: int = 0
     ignored_duplicates: int = 0
+    suppressed: int = 0  # contactos bloqueados por la lista de exclusión
+    suppressed_urls: int = 0  # URLs omitidas: dominio de una empresa dada de baja por NIT
+    suppressed_by_reason: dict[str, int] = field(default_factory=dict)
     batch_number: int = 0
     current_service: ServiceSnapshot | None = None
     current_batch: dict[str, Any] | None = None
@@ -214,10 +224,11 @@ class ScraperOrchestrator:
                 "started_at": None, "finished_at": None, "elapsed_seconds": 0.0, "settings": None,
                 "total": 0, "pending": 0, "in_progress": 0, "processed": 0, "failed": 0, "delegated": 0,
                 "progress": 0.0, "contacts_found": 0, "saved": 0, "ignored_duplicates": 0, "batch_number": 0,
+                "suppressed": 0, "suppressed_urls": 0, "suppressed_by_reason": {},
                 "current_service": None, "current_batch": None, "rotations_count": 0, "turn_changes": 0,
                 "rotations": [], "service_usage": [], "recent_results": [], "events": [], "pending_preview": [],
             }
-        finished = job.processed + job.failed + job.delegated
+        finished = job.processed + job.failed + job.delegated + job.suppressed_urls
         in_progress = sum(1 for s in job.batch_items.values() if s.state in ("queued", "fetching", "extracting"))
         end = job.finished_at or _now()
         current_batch = None
@@ -252,6 +263,9 @@ class ScraperOrchestrator:
             "contacts_found": job.contacts_found,
             "saved": job.saved,
             "ignored_duplicates": job.ignored_duplicates,
+            "suppressed": job.suppressed,
+            "suppressed_urls": job.suppressed_urls,
+            "suppressed_by_reason": dict(job.suppressed_by_reason),
             "batch_number": job.batch_number,
             "current_service": _ref(job.current_service) if self.is_running else None,
             "current_batch": current_batch if self.is_running else None,
@@ -461,6 +475,11 @@ class ScraperOrchestrator:
                         f"Completado: {job.processed} procesadas, {job.failed} fallidas, "
                         f"{job.delegated} delegadas, {job.saved} contactos nuevos."
                     )
+                    if job.suppressed or job.suppressed_urls:
+                        job.message += (
+                            f" Lista de exclusión: {job.suppressed} contacto(s) bloqueados, "
+                            f"{job.suppressed_urls} URL(s) omitidas."
+                        )
                     job.log(job.message, "success")
         except Exception as exc:  # pragma: no cover - defensivo
             job.status = "failed"
@@ -473,6 +492,24 @@ class ScraperOrchestrator:
             job.page_cache.clear()
             await fetch_client.aclose()
             await ai_client.aclose()
+            if job.suppressed or job.suppressed_urls:
+                await asyncio.to_thread(
+                    audit.record_now,
+                    "scrape.blocked",
+                    actor=Actor.system("motor de scraping"),
+                    entity_type="scrape_job",
+                    entity_id=job.job_id,
+                    summary=(
+                        f"Trabajo {job.job_id}: {job.suppressed} contacto(s) bloqueados y "
+                        f"{job.suppressed_urls} URL(s) omitidas por la lista de exclusión"
+                    ),
+                    details={
+                        "job_id": job.job_id,
+                        "suppressed": job.suppressed,
+                        "suppressed_urls": job.suppressed_urls,
+                        "by_reason": dict(job.suppressed_by_reason),
+                    },
+                )
 
     def _peek_next(self, job: JobState, current: ServiceSnapshot) -> ServiceSnapshot | None:
         saved_key = job.last_service_key
@@ -484,13 +521,34 @@ class ScraperOrchestrator:
 
     def _push_result(
         self, job: JobState, url: str, status: str, service: ServiceSnapshot | None, extractor: str | None,
-        found: int, saved: int, duplicates: int, error: str | None,
+        found: int, saved: int, duplicates: int, error: str | None, suppressed: int = 0,
     ) -> None:
         job.recent_results.append({
             "url": url, "status": status, "service_name": service.name if service else None,
             "extractor": extractor, "found": found, "saved": saved, "duplicates": duplicates,
-            "error": error, "finished_at": _now(),
+            "suppressed": suppressed, "error": error, "finished_at": _now(),
         })
+
+    def _skip_suppressed_url(self, job: JobState, item: UrlItem, state: BatchItemState, url: str, domain: str) -> UrlOutcome:
+        message = f"Omitida: {domain} pertenece a una empresa en la lista de exclusión (baja por NIT)"
+        state.state = "suppressed"
+        state.error = message
+        job.suppressed_urls += 1
+        job.suppressed_by_reason["company_domain_url"] = job.suppressed_by_reason.get("company_domain_url", 0) + 1
+        job.page_cache.pop(item.url, None)
+        self._push_result(job, url, "suppressed", None, None, 0, 0, 0, message)
+        _loggers["crm"].warning("[%s] ⊘ %s: %s", job.job_id, url, message)
+        return UrlOutcome("suppressed", item)
+
+    def _fail_compliance(self, job: JobState, item: UrlItem, state: BatchItemState, service: ServiceSnapshot | None) -> UrlOutcome:
+        message = "La lista de exclusión no está disponible: no se guardó nada de esta URL"
+        state.state = "failed"
+        state.error = message
+        job.failed += 1
+        job.page_cache.pop(item.url, None)
+        self._push_result(job, item.url, "failed", service, None, 0, 0, 0, message)
+        _loggers["crm"].error("[%s] ✗ %s: %s", job.job_id, item.url, message)
+        return UrlOutcome("failed", item)
 
     def _verify(self, page: PageData, contacts: list[NormalizedContact]) -> list[NormalizedContact]:
         """Descarta datos que no aparecen en la página (evita alucinaciones del modelo)."""
@@ -509,6 +567,14 @@ class ScraperOrchestrator:
     ) -> UrlOutcome:
         state = job.batch_items[item.url]
 
+        # 0) Cumplimiento: dominio de una empresa que se dio de baja por NIT → no se descarga
+        try:
+            blocked_domain = await asyncio.to_thread(url_blocked_domain, item.url)
+        except SuppressionUnavailable:
+            return self._fail_compliance(job, item, state, service)
+        if blocked_domain:
+            return self._skip_suppressed_url(job, item, state, item.url, blocked_domain)
+
         # 1) Descarga + limpieza (con caché para URLs reasignadas)
         page = job.page_cache.get(item.url)
         if page is None:
@@ -524,6 +590,14 @@ class ScraperOrchestrator:
                 return UrlOutcome("failed", item)
             page = result.page
             job.page_cache[item.url] = page
+            if page.final_url and page.final_url != item.url:
+                # La redirección puede llevar al dominio de una empresa excluida
+                try:
+                    redirected_block = await asyncio.to_thread(url_blocked_domain, page.final_url)
+                except SuppressionUnavailable:
+                    return self._fail_compliance(job, item, state, service)
+                if redirected_block:
+                    return self._skip_suppressed_url(job, item, state, page.final_url, redirected_block)
 
         contacts: list[NormalizedContact]
         extractor: str
@@ -617,28 +691,42 @@ class ScraperOrchestrator:
                         job.job_id, service.name, discarded, item.url,
                     )
 
-        # 3) Guardado con deduplicación
-        result = await asyncio.to_thread(
-            save_contacts, contacts, service_origin=INTERNAL_ORIGIN, batch_id=batch_id,
-            default_source_url=page.final_url, extracted_by=extractor,
-        )
+        # 3) Guardado con deduplicación (y filtro de la lista de exclusión)
+        try:
+            result = await asyncio.to_thread(
+                save_contacts, contacts, service_origin=INTERNAL_ORIGIN, batch_id=batch_id,
+                default_source_url=page.final_url, extracted_by=extractor,
+            )
+        except SuppressionUnavailable:
+            return self._fail_compliance(job, item, state, service)
         state.state = "done"
         state.found = len(contacts)
         state.saved = result.saved
         state.duplicates = result.ignored_duplicates
+        state.suppressed = result.suppressed
         job.processed += 1
         job.contacts_found += len(contacts)
         job.saved += result.saved
         job.ignored_duplicates += result.ignored_duplicates
+        job.suppressed += result.suppressed
+        for reason, count in result.suppressed_by_reason.items():
+            job.suppressed_by_reason[reason] = job.suppressed_by_reason.get(reason, 0) + count
         usage["urls"] += 1
         usage["contacts_saved"] += result.saved
         job.page_cache.pop(item.url, None)
         self._push_result(job, item.url, "done", service, extractor, len(contacts), result.saved,
-                          result.ignored_duplicates, None)
+                          result.ignored_duplicates, None, result.suppressed)
         _loggers["orchestrator"].info(
-            "[%s] ✓ %s → %d encontrados, %d nuevos, %d duplicados (%s)",
-            job.job_id, item.url, len(contacts), result.saved, result.ignored_duplicates, extractor,
+            "[%s] ✓ %s → %d encontrados, %d nuevos, %d duplicados%s (%s)",
+            job.job_id, item.url, len(contacts), result.saved, result.ignored_duplicates,
+            f", {result.suppressed} bloqueados por la lista de exclusión" if result.suppressed else "", extractor,
         )
+        if result.suppressed:
+            _loggers["crm"].warning(
+                "[%s] %s: %d contacto(s) no guardados por la lista de exclusión (%s)",
+                job.job_id, item.url, result.suppressed,
+                ", ".join(f"{c} {r}" for r, c in sorted(result.suppressed_by_reason.items())),
+            )
         return UrlOutcome("done", item)
 
 

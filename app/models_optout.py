@@ -23,6 +23,9 @@ class ExcludedContact(OptoutBase):
 
     - `email` es único y se guarda en minúsculas: es la clave de la exclusión.
     - Si se indica `nit`, se excluye a TODA la empresa (todos sus correos).
+    - Campos del módulo CRM (antes `unsubscribed_contacts`): `decline_reason` codificado,
+      `ip_address` / `user_agent` (prueba legal), `contact_id` y un teléfono opcional que la
+      ingesta (webhook y scraper) también bloquea.
     """
 
     __tablename__ = "excluded_contacts"
@@ -30,6 +33,7 @@ class ExcludedContact(OptoutBase):
         UniqueConstraint("email", name="uq_excluded_contacts_email"),
         Index("ix_excluded_contacts_nit", "nit"),
         Index("ix_excluded_contacts_declined_at", "declined_at"),
+        Index("ix_excluded_contacts_phone_key", "phone_key"),
         {"schema": OPTOUT_SCHEMA},
     )
 
@@ -47,5 +51,12 @@ class ExcludedContact(OptoutBase):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     # app_users.id de quien lo registró (sin FK: el bloque 2 puede estar en otra base)
     registered_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    # --- Módulo CRM ---
+    decline_reason: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    phone_key: Mapped[str | None] = mapped_column(String(15), nullable=True)
+    contact_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow, onupdate=utcnow)

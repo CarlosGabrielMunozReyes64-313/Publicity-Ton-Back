@@ -1,5 +1,12 @@
 # PostgreSQL en Railway: usuarios registrados y lista de exclusión
 
+> **Módulo CRM integrado.** Las tablas del antiguo microservicio CRM viven aquí. `app_users` y
+> `company_contacts` se comparten, y `company_contacts` suma `lead_source` y `tags`.
+> `unsubscribed_contacts` corresponde a `optout.excluded_contacts`, que suma `decline_reason`,
+> `phone`, `ip_address`, `user_agent` y `contact_id`. Además hay una tabla nueva, `audit_events`.
+> Las reglas de aprobación del CRM también las aplica la base (trigger `app_users_20_guard`).
+> Detalle: [`CRM.md`](CRM.md).
+
 Esta guía describe las dos estructuras de datos nuevas de Publicity-Ton-Back, cómo quedan en
 un único servicio PostgreSQL de Railway y cómo se usan desde la API.
 
@@ -99,45 +106,66 @@ y está dividido en secciones (`common`, `app`, `optout`, `link`).
 
 ---
 
-## 3. Configuración en Railway (paso a paso)
+## 3. Configuración en Railway (aplicada al proyecto `insightful-truth`)
 
-1. **Añade PostgreSQL** al proyecto (Create → Database → PostgreSQL). Un solo servicio.
-2. En el **servicio del backend**, ve a *Variables* y define:
+Proyecto `549960b6-e177-4ab0-949c-588b8432cb84`, entorno **production**. Servicios:
 
-   | Variable | Valor |
-   |---|---|
-   | `DATABASE_URL` | `${{Postgres.DATABASE_URL}}` (referencia; usa la red privada) |
-   | `AUTH_JWT_SECRET` | cadena aleatoria larga (`openssl rand -base64 48`) |
-   | `ADMIN_API_KEY` | cadena aleatoria (protege el panel de scraping y el bootstrap del admin) |
-   | `WEBHOOK_API_KEY` | cadena aleatoria (n8n, Dify… y `POST /api/optout/webhook`) |
-   | `CORS_ORIGINS` | URL pública del frontend, ej. `https://publicity-ton.up.railway.app` |
-   | `PUBLIC_BASE_URL` | URL pública del backend (se usa en los enlaces de baja) |
-   | `RAILPACK_PYTHON_VERSION` | `3.12` (opcional, fija la versión de Python) |
+| Servicio | Uso |
+|---|---|
+| **Publicity-Ton-Back** | Este backend (con el módulo CRM integrado). Repo `CarlosGabrielMunozReyes64-313/Publicity-Ton-Back`, rama `main`, Railpack |
+| **Postgres** | Base única: esquemas `public` + `optout` (bloques 1 y 2, CRM y auditoría) |
+| **Postgres-a0X1** | **Sin uso.** El CRM ya no es un servicio aparte. Puedes eliminarlo o usarlo como `OPTOUT_DATABASE_URL` (modo base separada, sin triggers entre bloques) |
 
-   No definas `OPTOUT_DATABASE_URL`: vacía significa misma base y esquema `optout`.
-   El nombre `Postgres` de la referencia debe coincidir exactamente con el nombre del servicio.
+**Por qué fallaba el despliegue**: Railpack detectaba Python pero no un comando de arranque, porque la
+app está en `app/main.py` y no en la raíz. Ahora está definido en el servicio y en el `Procfile`.
 
-3. En *Settings → Deploy* del backend:
-   - **Custom Start Command**:
-     `uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'`
-   - **Pre-Deploy Command**: `python -m app.cli db-init`. Aplica el script antes de cada despliegue
-     y, si falla, el despliegue no sale. Si no lo configuras, el backend aplica el script al
-     arrancar (`DB_AUTO_MIGRATE=true`). El script se puede repetir sin efectos y usa un bloqueo
-     para que dos réplicas no lo apliquen a la vez.
-   - **Healthcheck Path**: `/api/health` (comprueba ambas conexiones).
+### Settings → Deploy (ya configurado)
+| Ajuste | Valor |
+|---|---|
+| Custom Start Command | `python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*" --workers 1` |
+| Pre-Deploy Command | `python -m app.cli db-init` (aplica el esquema y re-aplica la lista de exclusión a los contactos recolectados; si falla, el despliegue no sale) |
+| Healthcheck Path / Timeout | `/api/health` / 120 s |
+| Restart Policy | `ON_FAILURE`, 5 reintentos |
+| Dominio público | `https://publicity-ton-back-production.up.railway.app` (puerto que asigna Railway en `$PORT`) |
+| Réplicas | 1 (el orquestador del scraper guarda el trabajo en memoria: no escales a más de una) |
 
-   Configúralo desde el panel. `railway.json` y `railway.toml` están en desuso en Railway y no deben
-   crearse.
+`railway.json` y `railway.toml` están en desuso en Railway: no se crean. El `Procfile` del repo
+lleva el mismo comando, por si algún día se borra el Start Command del panel.
 
-4. **Crea el primer administrador** (elige una opción):
-   - Con la `ADMIN_API_KEY` (solo funciona mientras no exista ningún admin):
-     ```bash
-     curl -X POST https://TU-BACKEND/api/auth/bootstrap-admin \
-       -H "X-Admin-Key: $ADMIN_API_KEY" -H "Content-Type: application/json" \
-       -d '{"full_name":"Gabriel","email":"gabriel@empresa.co","password":"UnaClaveLarga2026"}'
-     ```
-   - Con la CLI dentro del contenedor (`railway ssh`):
-     `python -m app.cli create-admin --email gabriel@empresa.co --name "Gabriel"`
+### Variables del servicio Publicity-Ton-Back (ya configuradas)
+
+| Variable | Valor |
+|---|---|
+| `DATABASE_URL` | `${{Postgres.DATABASE_URL}}` (referencia; red privada, sin coste de salida) |
+| `AUTH_JWT_SECRET` | aleatoria de 64 caracteres (generada) |
+| `ADMIN_API_KEY` | `adm_…` aleatoria (generada): protege el panel de scraping y `bootstrap-admin` |
+| `WEBHOOK_API_KEY` | `pt_…` aleatoria (generada): n8n, Dify, Make, Zapier, Coze, Botpress, Gemini |
+| `OPTOUT_TOKEN_SECRET` | aleatoria de 64 caracteres (generada): firma de los enlaces de baja |
+| `SUPPRESSION_WEBHOOK_SECRET` | aleatoria de 64 caracteres (generada): webhook de bajas firmado (`X-Signature`) |
+| `PUBLIC_BASE_URL` | `https://${{RAILWAY_PUBLIC_DOMAIN}}` |
+| `CORS_ORIGINS` | `https://nexus-publicity-manager.vercel.app,http://localhost:5173,http://127.0.0.1:5173` |
+| `DB_AUTO_MIGRATE` | `true` |
+| `OPTOUT_ENFORCE_ON_INGEST` | `true` |
+| `OPTOUT_BLOCK_COMPANY_DOMAINS` | `true` |
+| `OPTOUT_PUBLIC_UNSUBSCRIBE_ENABLED` | `false` (actívala cuando existan las campañas) |
+| `ALLOW_SELF_REGISTRATION` | `true` |
+| `LOG_LEVEL` | `INFO` |
+| `RAILPACK_PYTHON_VERSION` | `3.13` |
+| `PYTHONUNBUFFERED` | `1` |
+
+Los valores de las claves se leen en *Publicity-Ton-Back → Variables* (o `railway variables`).
+`OPTOUT_DATABASE_URL` no se define: vacía significa misma base con esquema `optout` y triggers.
+Si el panel publicado en Vercel usa otro dominio, añádelo a `CORS_ORIGINS`.
+
+### Primer administrador
+Mientras no exista ningún admin:
+```bash
+curl -X POST https://publicity-ton-back-production.up.railway.app/api/auth/bootstrap-admin \
+  -H "X-Admin-Key: $ADMIN_API_KEY" -H "Content-Type: application/json" \
+  -d '{"full_name":"Gabriel","email":"gabriel@empresa.co","password":"UnaClaveLarga2026"}'
+```
+También puedes usar la CLI dentro del contenedor (`railway ssh`):
+`python -m app.cli create-admin --email gabriel@empresa.co --name "Gabriel"`.
 
 **Para no gastar de más**:
 
@@ -170,6 +198,15 @@ Referencias: [PostgreSQL en Railway](https://docs.railway.com/guides/postgresql)
 | `OPTOUT_PUBLIC_UNSUBSCRIBE_ENABLED` | `false` | Activa el enlace público de baja (cuando existan las campañas) |
 | `OPTOUT_TOKEN_SECRET` | derivado de `AUTH_JWT_SECRET` | Firma de los enlaces de baja |
 | `MAX_OPTOUT_IMPORT_ROWS` | 20000 | Límite por importación |
+| `UNSUBSCRIBE_TOKEN_TTL_DAYS` | 365 | Validez de los enlaces de baja (0 = sin caducidad) |
+| `SUPPRESSION_WEBHOOK_SECRET` | (vacía = desactivado) | Webhook de bajas firmado con HMAC (módulo CRM) |
+| `OPTOUT_ENFORCE_ON_INGEST` | `true` | La ingesta y el scraper consultan la lista de exclusión |
+| `OPTOUT_BLOCK_COMPANY_DOMAINS` | `true` | Una baja con NIT bloquea el dominio corporativo de la empresa |
+| `AUDIT_RETENTION_DAYS` | 1825 | Retención de `python -m app.cli audit-prune` |
+
+Se aceptan también los nombres del antiguo CRM: `ALLOW_ACCESS_REQUESTS`, `PUBLIC_UNSUBSCRIBE_ENABLED`
+y `UNSUBSCRIBE_TOKEN_SECRET`. El catálogo completo está en [`.env.example`](../.env.example) y el
+módulo en [`CRM.md`](CRM.md).
 
 ---
 
@@ -301,6 +338,8 @@ Después define:
   pytest                                                              # SQLite
   TEST_DATABASE_URL=postgresql://u:p@localhost/pt_test pytest         # PostgreSQL (borra esa base)
   TEST_DATABASE_URL=… TEST_OPTOUT_DATABASE_URL=postgresql://u:p@localhost/pt_optout pytest
+  # además, migración real desde el esquema del antiguo CRM (borra esa base)
+  TEST_DATABASE_URL=… TEST_CRM_SOURCE_URL=postgresql://u:p@localhost/crm_legacy_test pytest
   ```
   Con PostgreSQL, además se comprueba que los modelos y el SQL tienen las mismas columnas, que el
   script se puede aplicar dos veces y que los triggers funcionan sin pasar por la API.

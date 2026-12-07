@@ -14,7 +14,7 @@ import math
 import uuid
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile, status
 from fastapi.responses import HTMLResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -26,6 +26,7 @@ from app.core.logbus import get_logger
 from app.core.nit import NitError
 from app.core.optout import (
     check_emails,
+    clean_decline_reason,
     clean_optout_nit,
     find_exclusion,
     import_exclusions,
@@ -33,6 +34,10 @@ from app.core.optout import (
     register_exclusion,
     resync_marketing_status,
 )
+from app.crm import audit
+from app.crm.audit import Actor
+from app.crm.flags import resync_flags
+from app.crm.suppression import full_index, invalidate_cache
 from app.core.normalizer import normalize_email
 from app.core.tokens import create_unsubscribe_token, read_unsubscribe_token
 from app.database import get_db, get_optout_db, triggers_link_blocks
@@ -72,7 +77,14 @@ def _result(result) -> ExclusionResult:  # type: ignore[no-untyped-def]
         exclusion=ExclusionOut.model_validate(result.exclusion),
         created=result.created,
         contacts_affected=result.contacts_affected,
+        scraped_contacts_flagged=result.scraped_contacts_flagged,
     )
+
+
+def resync_scraped_contacts(db: Session, odb: Session) -> tuple[int, int]:
+    """Re-aplica la lista completa a los contactos recolectados (marca y desmarca)."""
+    invalidate_cache()
+    return resync_flags(db, full_index(odb, db))
 
 
 # --------------------------------------------------------------------------- #
@@ -127,18 +139,24 @@ def create_exclusion(
     db: Session = Depends(get_db),
     odb: Session = Depends(get_optout_db),
 ) -> ExclusionResult:
-    result = register_exclusion(
-        odb,
-        db,
-        email=payload.email,
-        nit=payload.nit,
-        reason=payload.reason,
-        source=OptoutSource(payload.source),
-        campaign_ref=payload.campaign_ref,
-        declined_at=payload.declined_at,
-        notes=payload.notes,
-        registered_by=user.id,
-    )
+    try:
+        result = register_exclusion(
+            odb,
+            db,
+            email=payload.email,
+            nit=payload.nit,
+            reason=payload.reason,
+            source=OptoutSource(payload.source),
+            campaign_ref=payload.campaign_ref,
+            declined_at=payload.declined_at,
+            notes=payload.notes,
+            registered_by=user.id,
+            phone=payload.phone,
+            decline_reason=payload.decline_reason.value if payload.decline_reason else None,
+            actor=Actor.user(user),
+        )
+    except ValueError as exc:
+        raise api_error(422, "INVALID_EXCLUSION", str(exc)) from exc
     if not result.created:
         response.status_code = status.HTTP_200_OK
     return _result(result)
@@ -153,7 +171,9 @@ def import_json(
 ) -> ImportOut:
     if len(payload.items) > settings.max_optout_import_rows:
         raise api_error(413, "TOO_MANY_ROWS", f"Máximo {settings.max_optout_import_rows} filas por importación")
-    summary = import_exclusions(odb, db, payload.items, source=OptoutSource.IMPORT, registered_by=admin.id)
+    summary = import_exclusions(
+        odb, db, payload.items, source=OptoutSource.IMPORT, registered_by=admin.id, actor=Actor.user(admin)
+    )
     return ImportOut(**summary.__dict__)
 
 
@@ -180,7 +200,9 @@ async def import_csv(
         raise api_error(422, "EMPTY_FILE", "El archivo no tiene filas con correos")
     if len(rows) > settings.max_optout_import_rows:
         raise api_error(413, "TOO_MANY_ROWS", f"Máximo {settings.max_optout_import_rows} filas por importación")
-    summary = import_exclusions(odb, db, rows, source=OptoutSource.IMPORT, registered_by=admin.id)
+    summary = import_exclusions(
+        odb, db, rows, source=OptoutSource.IMPORT, registered_by=admin.id, actor=Actor.user(admin)
+    )
     return ImportOut(**summary.__dict__)
 
 
@@ -228,27 +250,54 @@ def delete_exclusion(
     exclusion_id: uuid.UUID,
     reason: str = Query(..., min_length=5, max_length=500, description="Por qué se retira (queda en el log)"),
     admin: AppUser = Depends(require_approved_admin),
+    db: Session = Depends(get_db),
     odb: Session = Depends(get_optout_db),
 ) -> Response:
     row = odb.get(ExcludedContact, exclusion_id)
     if row is None:
         raise api_error(status.HTTP_404_NOT_FOUND, "EXCLUSION_NOT_FOUND", "Registro de exclusión no encontrado")
+    snapshot = {
+        "email": row.email, "nit": row.nit, "phone": row.phone, "source": row.source.value,
+        "declined_at": row.declined_at, "decline_reason": row.decline_reason, "campaign_ref": row.campaign_ref,
+    }
     email = row.email
     odb.delete(row)
     odb.commit()
-    # Los contactos siguen 'unsubscribed': reactivarlos es una decisión explícita (PATCH del contacto)
+    # Los contactos empresariales siguen 'unsubscribed': reactivarlos es una decisión explícita
+    # (PATCH del contacto). Los contactos recolectados se re-sincronizan con la lista actual.
+    _flagged, cleared = resync_scraped_contacts(db, odb)
     log.warning("Exclusión retirada por %s: %s · motivo: %s", admin.email, email, reason.strip())
+    audit.record_now(
+        "suppression.delete",
+        actor=Actor.user(admin),
+        entity_type="suppression",
+        entity_id=exclusion_id,
+        summary=f"Baja retirada: {email} · motivo: {reason.strip()}"[:500],
+        details={**snapshot, "withdraw_reason": reason.strip(), "scraped_contacts_cleared": cleared},
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/resync", response_model=ResyncOut, summary="Re-aplicar toda la lista a los contactos empresariales")
 def resync(
-    _admin: AppUser = Depends(require_approved_admin),
+    admin: AppUser = Depends(require_approved_admin),
     db: Session = Depends(get_db),
     odb: Session = Depends(get_optout_db),
 ) -> ResyncOut:
     changed = resync_marketing_status(db, odb)
-    return ResyncOut(contacts_marked=changed, mode="database_triggers" if triggers_link_blocks() else "application")
+    flagged, cleared = resync_scraped_contacts(db, odb)
+    audit.record_now(
+        "suppression.resync",
+        actor=Actor.user(admin),
+        summary=f"Re-sincronización: {changed} contacto(s) empresariales y {flagged} recolectado(s) marcados",
+        details={"company_contacts_marked": changed, "scraped_flagged": flagged, "scraped_cleared": cleared},
+    )
+    return ResyncOut(
+        contacts_marked=changed,
+        mode="database_triggers" if triggers_link_blocks() else "application",
+        scraped_contacts_flagged=flagged,
+        scraped_contacts_cleared=cleared,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -266,8 +315,10 @@ def webhook_exclusions(
     odb: Session = Depends(get_optout_db),
 ) -> ImportOut:
     items = payload.items if isinstance(payload, WebhookExclusionBatch) else [payload]
-    rows = [item.model_dump() for item in items]
-    summary = import_exclusions(odb, db, rows, source=OptoutSource.WEBHOOK)
+    rows = [item.model_dump(mode="json") for item in items]
+    summary = import_exclusions(
+        odb, db, rows, source=OptoutSource.WEBHOOK, actor=Actor.webhook_key(), capture_request=True
+    )
     return ImportOut(**summary.__dict__)
 
 
@@ -312,7 +363,13 @@ button{{margin-top:1rem;padding:.7rem 1.2rem;border:0;border-radius:9px;backgrou
 font:inherit;font-weight:600;cursor:pointer}} button:focus-visible{{outline:3px solid #93c5fd;outline-offset:2px}}
 small{{color:#5b6476}}
 </style></head><body><main><h1>{html.escape(title)}</h1>{body}</main></body></html>"""
-    return HTMLResponse(document, status_code=status_code)
+    return HTMLResponse(
+        document,
+        status_code=status_code,
+        headers={
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+        },
+    )
 
 
 def _unsubscribe_target(token: str) -> tuple[str, str | None]:
@@ -332,6 +389,11 @@ def unsubscribe_page(token: str = Query(..., max_length=2048)) -> HTMLResponse:
         "Dejar de recibir publicidad",
         f"<p>Vas a excluir <strong>{safe}</strong> de nuestros correos publicitarios.</p>"
         f'<form method="post" action="?token={html.escape(quote(token))}">'
+        '<label for="r">Motivo (opcional)</label><br>'
+        '<select id="r" name="decline_reason"><option value="">Prefiero no decirlo</option>'
+        '<option value="NO_INTERESA">No me interesa</option>'
+        '<option value="CORREO_INCORRECTO">No soy el destinatario correcto</option>'
+        '<option value="SPAM">Lo considero spam</option><option value="OTRO">Otro</option></select><br>'
         '<button type="submit">Confirmar la baja</button></form>'
         "<p><small>Seguirás recibiendo, si aplica, mensajes transaccionales sobre servicios que tengas activos.</small></p>",
     )
@@ -340,11 +402,16 @@ def unsubscribe_page(token: str = Query(..., max_length=2048)) -> HTMLResponse:
 @router.post("/unsubscribe", response_class=HTMLResponse, include_in_schema=False)
 def unsubscribe_confirm(
     token: str = Query(..., max_length=2048),
+    decline_reason: str | None = Form(None),
     db: Session = Depends(get_db),
     odb: Session = Depends(get_optout_db),
 ) -> HTMLResponse:
     """Confirmación del formulario y también baja en un clic (RFC 8058, List-Unsubscribe-Post)."""
     email, campaign = _unsubscribe_target(token)
+    try:
+        code = clean_decline_reason(decline_reason)
+    except ValueError:
+        code = None
     try:
         register_exclusion(
             odb,
@@ -353,6 +420,8 @@ def unsubscribe_confirm(
             source=OptoutSource.FUTURE_EMAIL_UNSUBSCRIBE,
             campaign_ref=campaign,
             reason="Baja desde el enlace del correo",
+            decline_reason=code,
+            actor=Actor.unsubscribe_link(email),
         )
     except ValueError as exc:
         raise api_error(status.HTTP_400_BAD_REQUEST, "INVALID_LINK", "El enlace de baja no es válido") from exc

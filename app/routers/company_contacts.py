@@ -13,16 +13,18 @@ import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Response, status
-from sqlalchemy import Select, func, or_, select
+from sqlalchemy import Select, exists, func, or_, select, type_coerce
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.constants import MarketingStatus
+from app.constants import LeadSource, MarketingStatus
 from app.core.errors import api_error, constraint_name, db_error_message
 from app.core.logbus import get_logger
 from app.core.nit import NitError, format_nit, normalize_nit
 from app.core.optout import find_exclusion, marketing_eligibility
-from app.database import get_db, get_optout_db
+from app.crm.audit import Actor, add_event
+from app.database import get_db, get_optout_db, is_postgres
 from app.models import AppUser, CompanyContact
 from app.schemas.company_contact import (
     CompanyContactCreate,
@@ -82,6 +84,8 @@ def _filtered(
     industry: str | None,
     country: str | None,
     created_by: uuid.UUID | None,
+    lead_source: LeadSource | None = None,
+    tag: str | None = None,
 ) -> Select:
     if q and q.strip():
         term = q.strip().lower()
@@ -105,6 +109,15 @@ def _filtered(
         stmt = stmt.where(CompanyContact.country == country.strip().upper())
     if created_by:
         stmt = stmt.where(CompanyContact.created_by == created_by)
+    if lead_source:
+        stmt = stmt.where(CompanyContact.lead_source == lead_source.value)
+    if tag and tag.strip():
+        value = tag.strip().lower()
+        if is_postgres():
+            stmt = stmt.where(type_coerce(CompanyContact.tags, JSONB).contains([value]))  # jsonb @> (índice GIN)
+        else:  # SQLite: json_each recorre el arreglo (las tildes se guardan escapadas en el JSON)
+            elements = func.json_each(CompanyContact.tags).table_valued("value")
+            stmt = stmt.where(exists(select(1).select_from(elements).where(elements.c.value == value)))
     return stmt
 
 
@@ -115,6 +128,8 @@ def list_company_contacts(
     city: str | None = Query(None, max_length=120),
     industry: str | None = Query(None, max_length=120),
     country: str | None = Query(None, min_length=2, max_length=2),
+    lead_source: LeadSource | None = Query(None),
+    tag: str | None = Query(None, max_length=60, description="Contactos con esta etiqueta"),
     mine: bool = Query(False, description="Solo los que creé yo"),
     page: int = Query(1, ge=1),
     page_size: int = Query(25, ge=1, le=200),
@@ -131,6 +146,8 @@ def list_company_contacts(
         industry=industry,
         country=country,
         created_by=user.id if mine else None,
+        lead_source=lead_source,
+        tag=tag,
     )
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     column = getattr(CompanyContact, sort)
@@ -164,6 +181,7 @@ def create_company_contact(
         marketing = MarketingStatus.UNSUBSCRIBED
 
     contact = CompanyContact(
+        id=uuid.uuid4(),  # id conocido antes de confirmar: la auditoría va en la misma transacción
         company_name=payload.company_name,
         nit=payload.nit_base,
         nit_dv=payload.nit_dv,
@@ -178,10 +196,18 @@ def create_company_contact(
         website=payload.website,
         notes=payload.notes,
         marketing_status=marketing,
+        lead_source=(payload.lead_source or LeadSource.MANUAL).value,
+        tags=payload.tags or [],
         created_by=user.id,
         updated_by=user.id,
     )
     db.add(contact)
+    add_event(
+        db, "company_contact.create", actor=Actor.user(user), entity_type="company_contact", entity_id=contact.id,
+        summary=f"Contacto empresarial creado: {contact.company_name}",
+        details={"nit": contact.nit, "corporate_email": contact.corporate_email,
+                 "marketing_status": contact.marketing_status.value, "lead_source": contact.lead_source},
+    )
     _commit(db, payload.nit_base)
     db.refresh(contact)  # recoge lo que hayan ajustado los triggers de PostgreSQL
     log.info(
@@ -243,6 +269,10 @@ def update_company_contact(
     ):
         if field in data:
             setattr(contact, field, data[field].strip() if field == "company_name" else data[field])
+    if "lead_source" in data:
+        contact.lead_source = LeadSource(data["lead_source"] or LeadSource.MANUAL).value
+    if "tags" in data:
+        contact.tags = data["tags"] or []
 
     if not contact.corporate_email and not contact.phone_number:
         db.rollback()
@@ -258,6 +288,11 @@ def update_company_contact(
         contact.marketing_status = requested
 
     contact.updated_by = user.id
+    add_event(
+        db, "company_contact.update", actor=Actor.user(user), entity_type="company_contact", entity_id=contact.id,
+        summary=f"Contacto empresarial editado: {contact.company_name}",
+        details={"fields": sorted(data.keys()), "marketing_status": contact.marketing_status.value},
+    )
     _commit(db, contact.nit)
     db.refresh(contact)
     return contact
@@ -275,6 +310,11 @@ def delete_company_contact(
 ) -> Response:
     contact = _get(db, contact_id)
     name = contact.company_name
+    add_event(
+        db, "company_contact.delete", actor=Actor.user(admin), entity_type="company_contact", entity_id=contact.id,
+        summary=f"Contacto empresarial eliminado: {name}",
+        details={"nit": contact.nit, "corporate_email": contact.corporate_email},
+    )
     db.delete(contact)
     db.commit()
     log.warning("Contacto empresarial eliminado por %s: %s", admin.email, name)

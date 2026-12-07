@@ -23,6 +23,8 @@ os.environ["ADMIN_API_KEY"] = ""
 os.environ["AUTH_JWT_SECRET"] = "test-secret-" + "x" * 40
 os.environ["BLOCK_PRIVATE_NETWORKS"] = "false"
 os.environ["OPTOUT_PUBLIC_UNSUBSCRIBE_ENABLED"] = "true"
+os.environ["SUPPRESSION_WEBHOOK_SECRET"] = "test-suppression-secret-" + "s" * 20
+os.environ["OPTOUT_DOMAIN_CACHE_SECONDS"] = "60"
 
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402
@@ -55,7 +57,12 @@ def reset_database() -> None:
 
 @pytest.fixture()
 def client():
+    from app.crm.routers.suppressions import reset_public_limiter
+    from app.crm.suppression import invalidate_cache
+
     reset_database()
     reset_rate_limits()
+    reset_public_limiter()
+    invalidate_cache()
     with TestClient(app) as test_client:
         yield test_client

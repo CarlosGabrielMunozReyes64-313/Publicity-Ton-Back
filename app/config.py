@@ -118,18 +118,51 @@ class Settings:
     auth_token_ttl_minutes: int = field(
         default_factory=lambda: min(max(_env_int("AUTH_TOKEN_TTL_MINUTES", 480), 5), 60 * 24 * 30)
     )
-    # Permite que cualquiera solicite una cuenta (queda pendiente hasta que un admin la apruebe)
-    allow_self_registration: bool = field(default_factory=lambda: _env_bool("ALLOW_SELF_REGISTRATION", True))
+    # Permite que cualquiera solicite una cuenta (queda pendiente hasta que un admin la apruebe).
+    # ALLOW_ACCESS_REQUESTS es el nombre que usaba el CRM: se acepta como alias.
+    allow_self_registration: bool = field(
+        default_factory=lambda: _env_bool("ALLOW_SELF_REGISTRATION", _env_bool("ALLOW_ACCESS_REQUESTS", True))
+    )
     password_min_length: int = field(default_factory=lambda: max(8, _env_int("PASSWORD_MIN_LENGTH", 10)))
     login_max_attempts: int = field(default_factory=lambda: max(3, _env_int("LOGIN_MAX_ATTEMPTS", 5)))
     login_window_minutes: int = field(default_factory=lambda: max(1, _env_int("LOGIN_WINDOW_MINUTES", 15)))
 
-    # Lista de exclusión: enlace público de baja para los futuros correos publicitarios
+    # Lista de exclusión: enlace público de baja para los futuros correos publicitarios.
+    # PUBLIC_UNSUBSCRIBE_ENABLED / UNSUBSCRIBE_TOKEN_SECRET son los nombres del CRM (alias).
     optout_public_unsubscribe_enabled: bool = field(
-        default_factory=lambda: _env_bool("OPTOUT_PUBLIC_UNSUBSCRIBE_ENABLED", False)
+        default_factory=lambda: _env_bool(
+            "OPTOUT_PUBLIC_UNSUBSCRIBE_ENABLED", _env_bool("PUBLIC_UNSUBSCRIBE_ENABLED", False)
+        )
     )
-    optout_token_secret_env: str = field(default_factory=lambda: os.getenv("OPTOUT_TOKEN_SECRET", "").strip())
+    optout_token_secret_env: str = field(
+        default_factory=lambda: (
+            os.getenv("OPTOUT_TOKEN_SECRET", "").strip() or os.getenv("UNSUBSCRIBE_TOKEN_SECRET", "").strip()
+        )
+    )
+    # Validez de los enlaces de baja (días). 0 = sin caducidad.
+    unsubscribe_token_ttl_days: int = field(default_factory=lambda: max(0, _env_int("UNSUBSCRIBE_TOKEN_TTL_DAYS", 365)))
     max_optout_import_rows: int = field(default_factory=lambda: max(1, _env_int("MAX_OPTOUT_IMPORT_ROWS", 20000)))
+
+    # ---- Módulo CRM integrado ----
+    # Webhook de bajas firmado con HMAC (cabecera X-Signature: t=<unix>,v1=<hex>). Vacío = desactivado.
+    suppression_webhook_secret: str = field(default_factory=lambda: os.getenv("SUPPRESSION_WEBHOOK_SECRET", "").strip())
+    suppression_webhook_tolerance_seconds: int = field(
+        default_factory=lambda: max(30, _env_int("SUPPRESSION_WEBHOOK_TOLERANCE_SECONDS", 300))
+    )
+    # La ingesta (webhook /api/webhook/ingest y motor de scraping) consulta la lista de exclusión
+    optout_enforce_on_ingest: bool = field(default_factory=lambda: _env_bool("OPTOUT_ENFORCE_ON_INGEST", True))
+    # Una baja con NIT bloquea el dominio corporativo de esa empresa (correos y páginas a raspar)
+    optout_block_company_domains: bool = field(
+        default_factory=lambda: _env_bool("OPTOUT_BLOCK_COMPANY_DOMAINS", True)
+    )
+    # Dominios de correo gratuito adicionales que nunca se bloquean como "dominio de empresa"
+    optout_extra_free_email_domains: list[str] = field(
+        default_factory=lambda: [d.lower() for d in _env_list("OPTOUT_EXTRA_FREE_EMAIL_DOMAINS", [])]
+    )
+    # Segundos que se reutiliza el cálculo de dominios bloqueados (se invalida en cada baja)
+    optout_domain_cache_seconds: int = field(default_factory=lambda: max(0, _env_int("OPTOUT_DOMAIN_CACHE_SECONDS", 60)))
+    # Días que se conservan los eventos de auditoría al ejecutar `python -m app.cli audit-prune`
+    audit_retention_days: int = field(default_factory=lambda: max(30, _env_int("AUDIT_RETENTION_DAYS", 1825)))
 
     @property
     def resolved_optout_database_url(self) -> str:

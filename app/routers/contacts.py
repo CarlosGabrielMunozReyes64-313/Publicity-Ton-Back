@@ -36,6 +36,7 @@ def _filtered(
     service_origin: str | None,
     batch_id: str | None,
     has: str | None,
+    suppressed: bool | None = None,
 ) -> Select:
     if q and q.strip():
         term = q.strip()
@@ -59,6 +60,10 @@ def _filtered(
         stmt = stmt.where(Contact.phone.is_not(None))
     elif has == "both":
         stmt = stmt.where(Contact.email.is_not(None), Contact.phone.is_not(None))
+    if suppressed is True:
+        stmt = stmt.where(Contact.suppressed_at.is_not(None))
+    elif suppressed is False:
+        stmt = stmt.where(Contact.suppressed_at.is_(None))
     return stmt
 
 
@@ -76,11 +81,14 @@ def list_contacts(
     service_origin: ServiceOrigin | None = Query(None),
     batch_id: str | None = Query(None),
     has: HasFilter | None = Query(None),
+    suppressed: bool | None = Query(
+        None, description="true: solo los que están en la lista de exclusión · false: solo los no excluidos"
+    ),
     sort: SortField = Query("created_at"),
     order: Literal["asc", "desc"] = Query("desc"),
     db: Session = Depends(get_db),
 ) -> ContactPage:
-    base = _filtered(select(Contact), q, service_origin, batch_id, has)
+    base = _filtered(select(Contact), q, service_origin, batch_id, has, suppressed)
     total = db.scalar(select(func.count()).select_from(base.subquery())) or 0
     pages = max(1, math.ceil(total / page_size)) if total else 1
     rows = db.execute(_ordered(base, sort, order).offset((page - 1) * page_size).limit(page_size)).scalars().all()
@@ -93,8 +101,8 @@ def list_contacts(
     )
 
 
-def _row_dict(row: Contact) -> dict:
-    return {
+def _row_dict(row: Contact, include_suppressed: bool = False) -> dict:
+    data = {
         "id": row.id,
         "email": row.email,
         "phone": row.phone,
@@ -104,6 +112,10 @@ def _row_dict(row: Contact) -> dict:
         "extracted_by": row.extracted_by,
         "created_at": row.created_at.isoformat().replace("+00:00", "Z") if row.created_at else None,
     }
+    if include_suppressed:
+        data["suppressed_at"] = row.suppressed_at.isoformat().replace("+00:00", "Z") if row.suppressed_at else None
+        data["suppressed_reason"] = row.suppressed_reason
+    return data
 
 
 @router.get("/export", summary="Exporta contactos en CSV o JSON (descarga directa)")
@@ -113,8 +125,15 @@ def export_contacts(
     service_origin: ServiceOrigin | None = Query(None),
     batch_id: str | None = Query(None),
     has: HasFilter | None = Query(None),
+    include_suppressed: bool = Query(
+        False, description="Incluir los contactos que están en la lista de exclusión (por defecto se omiten)"
+    ),
 ) -> StreamingResponse:
-    stmt = _ordered(_filtered(select(Contact), q, service_origin, batch_id, has), "created_at", "desc")
+    suppressed_filter = None if include_suppressed else False
+    stmt = _ordered(
+        _filtered(select(Contact), q, service_origin, batch_id, has, suppressed_filter), "created_at", "desc"
+    )
+    fields = _EXPORT_FIELDS + (["suppressed_at", "suppressed_reason"] if include_suppressed else [])
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     filename = f"contacts_{stamp}.{format}"
 
@@ -125,12 +144,12 @@ def export_contacts(
 
     def csv_stream() -> Iterator[str]:
         buffer = io.StringIO()
-        writer = csv.DictWriter(buffer, fieldnames=_EXPORT_FIELDS)
+        writer = csv.DictWriter(buffer, fieldnames=fields)
         buffer.write("﻿")  # BOM para que Excel detecte UTF-8
         writer.writeheader()
         count = 0
         for row in iter_rows():
-            writer.writerow(_row_dict(row))
+            writer.writerow(_row_dict(row, include_suppressed))
             count += 1
             if count % 500 == 0:
                 yield buffer.getvalue()
@@ -142,12 +161,17 @@ def export_contacts(
         yield "["
         first = True
         for row in iter_rows():
-            yield ("" if first else ",") + "\n  " + json.dumps(_row_dict(row), ensure_ascii=False)
+            yield ("" if first else ",") + "\n  " + json.dumps(_row_dict(row, include_suppressed), ensure_ascii=False)
             first = False
         yield "\n]\n"
 
     filters = ", ".join(
-        f"{k}={v}" for k, v in {"q": q, "origen": service_origin, "lote": batch_id, "tipo": has}.items() if v
+        f"{k}={v}"
+        for k, v in {
+            "q": q, "origen": service_origin, "lote": batch_id, "tipo": has,
+            "con_excluidos": "sí" if include_suppressed else None,
+        }.items()
+        if v
     )
     log.info("Exportación %s solicitada%s", format.upper(), f" ({filters})" if filters else "")
     media = "text/csv; charset=utf-8" if format == "csv" else "application/json; charset=utf-8"

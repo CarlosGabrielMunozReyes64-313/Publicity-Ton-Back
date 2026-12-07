@@ -36,6 +36,8 @@ CATEGORIES: tuple[str, ...] = (
     "auth",
     "users",
     "optout",
+    "crm",  # módulo CRM: bajas, bloqueos de la ingesta y del scraper, elegibilidad
+    "audit",  # bitácora de auditoría (cada evento guardado en audit_events)
 )
 
 LEVELS: tuple[str, ...] = ("DEBUG", "INFO", "WARN", "ERROR")
@@ -206,6 +208,18 @@ class LogBusHandler(logging.Handler):
             self.handleError(record)
 
 
+class StdSplitHandler(logging.StreamHandler):
+    """INFO/DEBUG a stdout y WARNING/ERROR a stderr.
+
+    Railway (y otros PaaS) marcan como error todo lo que llega por stderr: así los logs normales
+    aparecen como info y solo las advertencias y errores se destacan.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:  # pragma: no cover - trivial
+        self.stream = sys.stderr if record.levelno >= logging.WARNING else sys.stdout
+        super().emit(record)
+
+
 class _CategoryFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         record.category_label = getattr(record, "category", None) or category_for(record.name)
@@ -227,13 +241,23 @@ def install_log_capture() -> None:
     project = logging.getLogger(ROOT_LOGGER)
     project.setLevel(getattr(logging, settings.log_level, logging.INFO))
     project.addHandler(handler)
-    console = logging.StreamHandler(sys.stderr)
+    console = StdSplitHandler()
     console.setFormatter(_CategoryFormatter("%(levelname)-7s [%(category_label)s] %(message)s"))
     project.addHandler(console)
     project.propagate = False
 
     for name in ("uvicorn.error", "fastapi"):
         logging.getLogger(name).addHandler(handler)
+
+    # Los manejadores de consola de uvicorn escriben todo en stderr: se reparten igual que los del proyecto
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        target = logging.getLogger(name)
+        for index, existing in enumerate(list(target.handlers)):
+            if type(existing) is logging.StreamHandler and existing.stream in (sys.stderr, sys.stdout):
+                replacement = StdSplitHandler()
+                replacement.setFormatter(existing.formatter)
+                replacement.setLevel(existing.level)
+                target.handlers[index] = replacement
 
 
 def install_shutdown_signal_hook() -> None:

@@ -8,10 +8,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.constants import OptoutSource
+from app.constants import DeclineReason, OptoutSource
 from app.core.nit import NitError
 from app.core.optout import clean_optout_nit
-from app.schemas.common import Email, OptionalText
+from app.schemas.common import Email, OptionalText, Phone
 
 
 class ExclusionCreate(BaseModel):
@@ -26,6 +26,10 @@ class ExclusionCreate(BaseModel):
     campaign_ref: OptionalText = Field(default=None, max_length=120)
     declined_at: datetime | None = Field(default=None, description="Cuándo declinó (por defecto: ahora)")
     notes: OptionalText = Field(default=None, max_length=10_000)
+    decline_reason: DeclineReason | None = Field(
+        default=None, description="Motivo codificado (módulo CRM): NO_INTERESA, CORREO_INCORRECTO, SPAM u OTRO"
+    )
+    phone: Phone = Field(default=None, description="Opcional: la ingesta también bloqueará este teléfono")
 
     @field_validator("nit")
     @classmethod
@@ -45,6 +49,8 @@ class WebhookExclusionIn(BaseModel):
     campaign_ref: OptionalText = Field(default=None, max_length=120)
     declined_at: datetime | None = None
     notes: OptionalText = Field(default=None, max_length=10_000)
+    decline_reason: DeclineReason | None = None
+    phone: Phone = None
 
     @field_validator("nit")
     @classmethod
@@ -72,12 +78,21 @@ class ExclusionOut(BaseModel):
     notes: str | None
     registered_by: uuid.UUID | None
     created_at: datetime
+    # Módulo CRM
+    decline_reason: str | None = None
+    phone: str | None = None
+    contact_id: uuid.UUID | None = None
+    ip_address: str | None = None
+    user_agent: str | None = None
 
 
 class ExclusionResult(BaseModel):
     exclusion: ExclusionOut
     created: bool = Field(description="false si el correo ya estaba en la lista (no se duplica)")
     contacts_affected: int = Field(description="Contactos empresariales con ese correo/NIT, ya marcados 'unsubscribed'")
+    scraped_contacts_flagged: int = Field(
+        default=0, description="Contactos recolectados (scraper/webhook) marcados como excluidos"
+    )
 
 
 class ExclusionPage(BaseModel):
@@ -108,6 +123,7 @@ class ImportOut(BaseModel):
     duplicates_in_file: int
     invalid: list[ImportInvalidRow]
     contacts_affected: int
+    scraped_contacts_flagged: int = 0
 
 
 class CheckOut(BaseModel):
@@ -140,6 +156,8 @@ class DeleteExclusionIn(BaseModel):
 class ResyncOut(BaseModel):
     contacts_marked: int
     mode: Literal["database_triggers", "application"]
+    scraped_contacts_flagged: int = Field(default=0, description="Contactos recolectados marcados como excluidos")
+    scraped_contacts_cleared: int = Field(default=0, description="Contactos recolectados que dejaron de estar excluidos")
 
 
 class UnsubscribeLinkIn(BaseModel):

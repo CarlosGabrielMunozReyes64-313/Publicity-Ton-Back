@@ -100,6 +100,12 @@ class IngestResponse(BaseModel):
     invalid: int
     saved: int
     ignored_duplicates: int
+    suppressed: int = Field(
+        default=0, description="Bloqueados por la lista de exclusión publicitaria (no se guardan)"
+    )
+    suppressed_by_reason: dict[str, int] = Field(
+        default_factory=dict, description="email · phone · company_domain (baja por NIT de la empresa)"
+    )
     dry_run: bool
 
 

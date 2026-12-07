@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 from app.config import settings
 
 JobStatus = Literal["idle", "running", "stopping", "completed", "stopped", "exhausted", "failed"]
-ItemState = Literal["queued", "fetching", "extracting", "done", "failed", "requeued", "delegated"]
+ItemState = Literal["queued", "fetching", "extracting", "done", "failed", "requeued", "delegated", "suppressed"]
 RotationMode = Literal["round_robin", "sticky"]
 
 
@@ -45,6 +45,7 @@ class BatchItem(BaseModel):
     found: int = 0
     saved: int = 0
     duplicates: int = 0
+    suppressed: int = 0
     error: str | None = None
 
 
@@ -76,12 +77,13 @@ class ServiceUsage(BaseModel):
 
 class UrlResult(BaseModel):
     url: str
-    status: Literal["done", "failed", "delegated"]
+    status: Literal["done", "failed", "delegated", "suppressed"]
     service_name: str | None
     extractor: str | None
     found: int
     saved: int
     duplicates: int
+    suppressed: int = Field(default=0, description="Contactos no guardados por la lista de exclusión")
     error: str | None
     finished_at: datetime
 
@@ -120,6 +122,9 @@ class ScrapeStatus(BaseModel):
     contacts_found: int
     saved: int
     ignored_duplicates: int
+    suppressed: int = Field(default=0, description="Contactos bloqueados por la lista de exclusión")
+    suppressed_urls: int = Field(default=0, description="URLs omitidas: empresa dada de baja por NIT")
+    suppressed_by_reason: dict[str, int] = Field(default_factory=dict)
     batch_number: int
     current_service: ServiceRef | None
     current_batch: CurrentBatch | None

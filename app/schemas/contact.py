@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 
 class ContactOut(BaseModel):
@@ -16,6 +16,21 @@ class ContactOut(BaseModel):
     batch_id: str | None
     extracted_by: str | None
     created_at: datetime
+    suppressed: bool = False
+    suppressed_at: datetime | None = None
+    suppressed_reason: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _suppressed(cls, data):  # type: ignore[no-untyped-def]
+        if not isinstance(data, dict) and hasattr(data, "suppressed_at"):
+            return {
+                "id": data.id, "email": data.email, "phone": data.phone, "source_url": data.source_url,
+                "service_origin": data.service_origin, "batch_id": data.batch_id, "extracted_by": data.extracted_by,
+                "created_at": data.created_at, "suppressed": data.suppressed_at is not None,
+                "suppressed_at": data.suppressed_at, "suppressed_reason": data.suppressed_reason,
+            }
+        return data
 
 
 class ContactPage(BaseModel):
@@ -41,3 +56,6 @@ class StatsOut(BaseModel):
     exhausted_services: int
     by_origin: dict[str, int]
     by_extractor: dict[str, int]
+    # Módulo CRM: contactos recolectados que están en la lista de exclusión (no se exportan)
+    suppressed_contacts: int = 0
+    optout_entries: int = 0

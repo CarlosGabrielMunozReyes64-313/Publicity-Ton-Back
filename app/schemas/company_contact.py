@@ -7,9 +7,9 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.constants import MarketingStatus
+from app.constants import LeadSource, MarketingStatus
 from app.core.nit import NitError, format_nit, normalize_nit
-from app.schemas.common import CountryCode, OptionalEmail, OptionalText, Phone, Website
+from app.schemas.common import CountryCode, OptionalEmail, OptionalText, Phone, Tags, Website
 
 
 class _ContactFields(BaseModel):
@@ -26,6 +26,11 @@ class _ContactFields(BaseModel):
     website: Website = None
     notes: OptionalText = Field(default=None, max_length=10_000)
     marketing_status: MarketingStatus | None = None
+    # Módulo CRM
+    lead_source: LeadSource | None = Field(
+        default=None, description="MANUAL, WEB_FORM, CSV_IMPORT, SCRAPING, API, REFERRAL, EVENT u OTHER"
+    )
+    tags: Tags = Field(default=None, description="Etiquetas (lista o texto separado por comas)")
 
 
 class CompanyContactCreate(_ContactFields):
@@ -71,6 +76,8 @@ class CompanyContactOut(BaseModel):
     website: str | None
     notes: str | None
     marketing_status: MarketingStatus
+    lead_source: str = "MANUAL"
+    tags: list[str] = Field(default_factory=list)
     created_by: uuid.UUID | None
     updated_by: uuid.UUID | None
     created_at: datetime

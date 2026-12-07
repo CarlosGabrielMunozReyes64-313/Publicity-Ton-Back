@@ -2,7 +2,8 @@
 
 - Scraper: `contacts`, `agent_services` (sin cambios).
 - Usuarios registrados: `app_users` (acceso solo con aprobación del admin).
-- Contactos empresariales: `company_contacts`.
+- Contactos empresariales: `company_contacts` (con lead_source y tags del módulo CRM).
+- Auditoría del módulo CRM: `audit_events` (solo inserción).
 
 La lista de exclusión (bloque 2) está en `app/models_optout.py`, con su propia base declarativa.
 En PostgreSQL el DDL de `app_users` y `company_contacts` (restricciones, índices y triggers)
@@ -16,6 +17,8 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -29,11 +32,13 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
-from app.constants import MarketingStatus, UserRole
+from app.constants import LeadSource, MarketingStatus, UserRole
 from app.database import Base
 
 
@@ -82,6 +87,10 @@ class TZDateTime(TypeDecorator):
         return value.astimezone(timezone.utc)
 
 
+# JSON portable: jsonb en PostgreSQL, JSON (texto) en SQLite
+JsonType = JSON().with_variant(JSONB(), "postgresql")
+
+
 def str_enum(enum_cls: type[enum.Enum], *, length: int, constraint: str) -> Enum:
     """Enum guardado como VARCHAR + CHECK (más fácil de ampliar que un ENUM nativo)."""
     return Enum(
@@ -107,6 +116,14 @@ class Contact(Base):
     # Solo para el motor interno: servicio/extractor que validó el contacto (gemini, n8n, regex...)
     extracted_by: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False, index=True)
+    # Módulo CRM: el correo/teléfono (o su empresa) está en la lista de exclusión publicitaria.
+    # Se marca al registrar la baja y se excluye de las exportaciones salvo que se pida.
+    suppressed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    suppressed_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+    @property
+    def is_suppressed(self) -> bool:
+        return self.suppressed_at is not None
 
 
 # Red de seguridad a nivel de base de datos: nunca dos filas con la misma combinación (email, phone).
@@ -221,6 +238,11 @@ class CompanyContact(Base):
         nullable=False,
         default=MarketingStatus.ACTIVE,
     )
+    # Campos del módulo CRM
+    lead_source: Mapped[str] = mapped_column(
+        String(30), nullable=False, default=LeadSource.MANUAL.value, server_default=text("'MANUAL'")
+    )
+    tags: Mapped[list[str]] = mapped_column(JsonType, nullable=False, default=list, server_default=text("'[]'"))
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("app_users.id", ondelete="SET NULL"), nullable=True
     )
@@ -235,3 +257,30 @@ class CompanyContact(Base):
         from app.core.nit import format_nit
 
         return format_nit(self.nit, self.nit_dv)
+
+
+# =========================================================================== #
+# Módulo CRM · bitácora de auditoría (solo inserción; en PostgreSQL lo garantiza un trigger)
+# =========================================================================== #
+class AuditEvent(Base):
+    __tablename__ = "audit_events"
+    __table_args__ = (
+        Index("ix_audit_events_occurred_at", "occurred_at"),
+        Index("ix_audit_events_action", "action"),
+        Index("ix_audit_events_entity", "entity_type", "entity_id"),
+    )
+
+    # BIGINT en PostgreSQL; INTEGER en SQLite (solo así es autoincremental)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    occurred_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+    actor_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    actor_label: Mapped[str | None] = mapped_column(String(254), nullable=True)
+    action: Mapped[str] = mapped_column(String(60), nullable=False)
+    entity_type: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    entity_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    summary: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    details: Mapped[dict | None] = mapped_column(JsonType, nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

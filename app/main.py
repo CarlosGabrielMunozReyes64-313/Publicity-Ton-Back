@@ -1,4 +1,4 @@
-"""Punto de entrada de Publicity-Ton-Back (FastAPI)."""
+"""Punto de entrada de Publicity-Ton-Back (FastAPI) con el módulo CRM integrado."""
 
 from __future__ import annotations
 
@@ -9,11 +9,17 @@ import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import auth_secret_from_env, get_webhook_api_keys, settings, webhook_key_from_env
 from app.core.logbus import get_logger, install_log_capture, install_shutdown_signal_hook, logbus
 from app.core.orchestrator import orchestrator
+from app.crm import CRM_LEGACY_PREFIXES, CRM_PREFIX
+from app.crm.context import RequestContextMiddleware, SecurityHeadersMiddleware
+from app.crm.errors import crm_http_exception_handler, crm_validation_exception_handler
+from app.crm.routers import include_crm_routers
 from app.database import describe_layout, init_db, is_postgres
 from app.routers import (
     auth,
@@ -32,6 +38,7 @@ from app.routers import (
 
 logger = get_logger("server")
 http_logger = get_logger("http")
+crm_logger = get_logger("crm")
 
 # Rutas que el panel consulta periódicamente: no se registran salvo que fallen
 _QUIET_GET_PREFIXES = (
@@ -69,6 +76,19 @@ async def lifespan(_app: FastAPI):
     logger.info("Webhook listo en POST /api/webhook/ingest (%d clave(s) válidas)", len(keys))
     if settings.admin_api_key:
         logger.info("Protección de administración activa (X-Admin-Key)")
+    crm_logger.info(
+        "Módulo CRM integrado en %s (alias %s). Lista de exclusión en la ingesta: %s · dominios de empresa: %s",
+        CRM_PREFIX,
+        ", ".join(CRM_LEGACY_PREFIXES),
+        "activa" if settings.optout_enforce_on_ingest else "DESACTIVADA",
+        "sí" if settings.optout_block_company_domains else "no",
+    )
+    if not settings.optout_enforce_on_ingest:
+        crm_logger.warning("OPTOUT_ENFORCE_ON_INGEST=false: el webhook y el scraper NO consultan la lista de exclusión")
+    if settings.suppression_webhook_secret:
+        if len(settings.suppression_webhook_secret) < 32:
+            crm_logger.warning("SUPPRESSION_WEBHOOK_SECRET tiene menos de 32 caracteres: usa uno más largo")
+        crm_logger.info("Webhook de bajas firmado (X-Signature) activo en %s/suppressions/decline", CRM_PREFIX)
     if settings.cors_allow_all:
         logger.warning("CORS abierto a cualquier origen (CORS_ALLOW_ALL=true)")
     else:
@@ -111,7 +131,10 @@ class RequestLogMiddleware:
             elapsed = (time.perf_counter() - started) * 1000
             query = scope.get("query_string", b"").decode("latin-1")
             # Sin parámetros en rutas con datos personales o secretos (correos, tokens de baja)
-            private = path.startswith(("/api/logs", "/api/optout", "/api/auth")) or "admin_key" in query
+            private = (
+                path.startswith(("/api/logs", "/api/optout", "/api/auth", CRM_PREFIX) + CRM_LEGACY_PREFIXES)
+                or "admin_key" in query
+            )
             shown = f"{path}?{query}" if query and not private else path
             http_logger.log(level, "%s %s → %d (%.0f ms)", method, shown, status_code, elapsed)
 
@@ -136,11 +159,15 @@ app = FastAPI(
         "API del proyecto Publicity-Ton: recolección, limpieza y almacenamiento privado de contactos "
         "públicos (correos y teléfonos) en una base de datos común. Fuentes: motor interno de scraping "
         "con rotación de 10 en 10 por servicio y webhook para agentes externos (n8n, Dify, Make, Zapier, "
-        "Coze, Botpress y Gemini)."
+        "Coze, Botpress y Gemini). Incluye el módulo CRM integrado (/api/crm): usuarios con aprobación, "
+        "lista de supresión (opt-out) que la ingesta y el scraper respetan, elegibilidad publicitaria y "
+        "bitácora de auditoría."
     ),
     version=settings.version,
     lifespan=lifespan,
 )
+app.add_exception_handler(StarletteHTTPException, crm_http_exception_handler)
+app.add_exception_handler(RequestValidationError, crm_validation_exception_handler)
 
 class PrivateNetworkAccessMiddleware:
     """Responde a la verificación de Chrome "Private Network Access".
@@ -192,6 +219,9 @@ app.add_middleware(
 )
 if not _NATIVE_PNA:
     app.add_middleware(PrivateNetworkAccessMiddleware)
+app.add_middleware(SecurityHeadersMiddleware, crm_prefixes=(CRM_PREFIX,) + CRM_LEGACY_PREFIXES)
+# El más externo: IP, User-Agent y X-Request-ID disponibles para la auditoría en toda la petición
+app.add_middleware(RequestContextMiddleware)
 
 # Rutas existentes (se mantienen)
 app.include_router(items.router)
@@ -211,6 +241,9 @@ app.include_router(users.router)
 app.include_router(company_contacts.router)
 app.include_router(optout.router)
 
+# Módulo CRM integrado (antes microservicio Node/Prisma): /api/crm/* + alias /api/suppressions, /api/admin/users
+include_crm_routers(app)
+
 
 @app.get("/")
 def inicio():
@@ -219,4 +252,5 @@ def inicio():
         "docs": "/docs",
         "webhook": "POST /api/webhook/ingest (cabecera X-API-Key)",
         "login": "POST /api/auth/login",
+        "crm": CRM_PREFIX,
     }

@@ -7,8 +7,9 @@ from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from app.constants import EXTRACTORS, INTERNAL_ORIGIN, SERVICE_ORIGINS
-from app.database import get_db
+from app.database import get_db, get_optout_db
 from app.models import AgentService, Contact
+from app.models_optout import ExcludedContact
 from app.schemas.contact import StatsOut
 from app.security import require_admin
 
@@ -16,7 +17,7 @@ router = APIRouter(prefix="/api", tags=["stats"], dependencies=[Depends(require_
 
 
 @router.get("/stats", response_model=StatsOut, summary="Métricas de la base de datos común")
-def get_stats(db: Session = Depends(get_db)) -> StatsOut:
+def get_stats(db: Session = Depends(get_db), odb: Session = Depends(get_optout_db)) -> StatsOut:
     total = db.scalar(select(func.count(Contact.id))) or 0
     unique_emails = db.scalar(select(func.count(func.distinct(Contact.email)))) or 0
     unique_phones = db.scalar(select(func.count(func.distinct(Contact.phone)))) or 0
@@ -70,4 +71,6 @@ def get_stats(db: Session = Depends(get_db)) -> StatsOut:
         exhausted_services=exhausted_services,
         by_origin=by_origin,
         by_extractor=by_extractor,
+        suppressed_contacts=db.scalar(select(func.count(Contact.id)).where(Contact.suppressed_at.is_not(None))) or 0,
+        optout_entries=odb.scalar(select(func.count(ExcludedContact.id))) or 0,
     )

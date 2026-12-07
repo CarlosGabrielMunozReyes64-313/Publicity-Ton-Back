@@ -33,7 +33,7 @@ log = get_logger("database")
 SQL_SCHEMA_FILE = BASE_DIR / "sql" / "postgres_schema.sql"
 
 # Tablas de la base principal cuyo DDL vive en sql/postgres_schema.sql (en PostgreSQL)
-SQL_MANAGED_TABLES = frozenset({"app_users", "company_contacts"})
+SQL_MANAGED_TABLES = frozenset({"app_users", "company_contacts", "audit_events"})
 OPTOUT_SCHEMA = "optout"
 
 # Número fijo para pg_advisory_xact_lock: dos réplicas arrancando a la vez no aplican
@@ -245,7 +245,42 @@ def init_db(apply_schema: bool | None = None) -> None:
     if not is_postgres(optout_engine):
         OptoutBase.metadata.create_all(bind=optout_engine)
     _add_missing_columns()
+    _add_missing_optout_columns()
+    _ensure_indexes()
     _warn_if_schema_missing()
+
+
+def _add_missing_optout_columns() -> None:
+    """SQLite / base separada sin script: añade a excluded_contacts las columnas del módulo CRM."""
+    if is_postgres(optout_engine):
+        return  # en PostgreSQL las añade sql/postgres_schema.sql (ALTER TABLE ... IF NOT EXISTS)
+    from app.models_optout import ExcludedContact
+
+    table = ExcludedContact.__table__
+    inspector = inspect(optout_engine)
+    if not inspector.has_table(table.name):
+        return
+    existing = {col["name"] for col in inspector.get_columns(table.name)}
+    with optout_engine.begin() as conn:
+        for column in table.columns:
+            if column.name not in existing:
+                col_type = column.type.compile(dialect=optout_engine.dialect)
+                conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {col_type}'))
+
+
+def _ensure_indexes() -> None:
+    """Índices de columnas añadidas después (create_all no los crea en tablas existentes)."""
+    statements = [
+        "CREATE INDEX IF NOT EXISTS ix_contacts_suppressed_at ON contacts (suppressed_at)",
+    ]
+    if not is_postgres(optout_engine):
+        statements_optout = ["CREATE INDEX IF NOT EXISTS ix_excluded_contacts_phone_key ON excluded_contacts (phone_key)"]
+        with optout_engine.begin() as conn:
+            for statement in statements_optout:
+                conn.execute(text(statement))
+    with engine.begin() as conn:
+        for statement in statements:
+            conn.execute(text(statement))
 
 
 def _warn_if_schema_missing() -> None:
@@ -280,7 +315,10 @@ def _add_missing_columns() -> None:
                     continue
                 col_type = column.type.compile(dialect=engine.dialect)
                 default_sql = ""
-                if column.default is not None and getattr(column.default, "is_scalar", False):
+                server_default = getattr(column.server_default, "arg", None)
+                if server_default is not None and hasattr(server_default, "text"):
+                    default_sql = f" DEFAULT {server_default.text}"
+                elif column.default is not None and getattr(column.default, "is_scalar", False):
                     value = column.default.arg
                     if isinstance(value, bool):
                         # PostgreSQL no acepta 1/0 como booleano; SQLite sí acepta TRUE/FALSE

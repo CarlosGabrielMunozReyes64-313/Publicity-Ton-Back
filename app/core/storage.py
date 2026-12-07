@@ -1,9 +1,15 @@
-"""Guardado en la base de datos común con deduplicación estricta."""
+"""Guardado en la base de datos común con deduplicación estricta y filtro de cumplimiento.
+
+Antes de deduplicar, cada contacto pasa por el filtro del módulo CRM (`app.crm.guard`): si su
+correo o teléfono está en la lista de exclusión, o su correo pertenece a una empresa que se dio
+de baja por NIT, NO se guarda y se cuenta en `suppressed`. Si la lista no responde se lanza
+`SuppressionUnavailable` (falla cerrada) y no se guarda nada.
+"""
 
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable
 
 from sqlalchemy import select
@@ -11,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.normalizer import NormalizedContact
+from app.crm.guard import filter_contacts
 from app.database import SessionLocal
 from app.models import Contact
 
@@ -22,10 +29,16 @@ _WRITE_LOCK = threading.Lock()
 class SaveResult:
     saved: int = 0
     ignored_duplicates: int = 0
+    # Bloqueados por la lista de exclusión (no se guardan)
+    suppressed: int = 0
+    suppressed_by_reason: dict[str, int] = field(default_factory=dict)
 
     def __iadd__(self, other: "SaveResult") -> "SaveResult":
         self.saved += other.saved
         self.ignored_duplicates += other.ignored_duplicates
+        self.suppressed += other.suppressed
+        for reason, count in other.suppressed_by_reason.items():
+            self.suppressed_by_reason[reason] = self.suppressed_by_reason.get(reason, 0) + count
         return self
 
 
@@ -59,6 +72,15 @@ def save_contacts(
     items = list(contacts)
     if not items:
         return result
+
+    # Cumplimiento: lista de exclusión (correo, teléfono y dominio de empresas dadas de baja por NIT)
+    guard = filter_contacts(items)
+    if guard.blocked:
+        result.suppressed = len(guard.blocked)
+        result.suppressed_by_reason = guard.by_reason
+        items = guard.allowed
+        if not items:
+            return result
 
     own_session = db is None
     session = db or SessionLocal()
@@ -105,7 +127,7 @@ def save_contacts(
             except IntegrityError:
                 # Red de seguridad: reintenta fila por fila respetando el índice único
                 session.rollback()
-                result = SaveResult()
+                result = SaveResult(suppressed=result.suppressed, suppressed_by_reason=result.suppressed_by_reason)
                 for row in pending:
                     try:
                         with session.begin_nested():
