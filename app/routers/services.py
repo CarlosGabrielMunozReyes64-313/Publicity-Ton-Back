@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import defaultdict
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -19,18 +20,26 @@ from app.core.providers import (
     run_provider,
 )
 from app.core.quota import refresh_daily_limits, reset_service_quota, today_key
-from app.database import get_db
+from app.core.tokens import looks_like_jwt
+from app.crm import audit
+from app.crm.audit import Actor
+from app.database import SessionLocal, get_db
 from app.models import AgentService, utcnow
 from app.schemas.service import (
     BulkResetResult,
     ServiceCreate,
+    ServiceExport,
+    ServiceExportItem,
+    ServiceImportIn,
+    ServiceImportItem,
+    ServiceImportResult,
     ServiceOut,
     ServiceTestConfig,
     ServiceTestResult,
     ServiceToggle,
     ServiceUpdate,
 )
-from app.security import mask_secret, require_admin
+from app.security import mask_secret, require_admin, resolve_user
 
 router = APIRouter(prefix="/api/services", tags=["services"], dependencies=[Depends(require_admin)])
 log = get_logger("services")
@@ -173,6 +182,182 @@ def reset_all(db: Session = Depends(get_db)) -> BulkResetResult:
     db.commit()
     log.info("Cuota diaria reiniciada en %d servicios", len(rows))
     return BulkResetResult(reset=len(rows))
+
+
+# --------------------------------------------------------------------------- #
+# Exportar / importar la configuración de los agentes (copia de seguridad o traspaso)
+# --------------------------------------------------------------------------- #
+_CONFIG_FIELDS = ("name", "endpoint_url", "model_name", "batch_size", "is_active", "priority")
+
+
+def _request_actor(request: Request) -> Actor:
+    """Quién hizo la operación: un usuario con sesión o la clave de administración."""
+    auth = request.headers.get("authorization") or ""
+    token = request.headers.get("x-admin-key") or (auth[7:].strip() if auth.lower().startswith("bearer ") else "")
+    if token and looks_like_jwt(token):
+        try:
+            with SessionLocal() as db:
+                return Actor.user(resolve_user(db, token))
+        except HTTPException:
+            pass
+    return Actor.admin_key()
+
+
+def _wanted_config(item: ServiceExportItem) -> dict[str, object]:
+    """Valores del archivo normalizados como se guardan (modelo por defecto de Gemini incluido)."""
+    model_name = item.model_name or None
+    if item.service_type == "gemini" and not model_name:
+        model_name = settings.gemini_default_model
+    return {
+        "name": item.name.strip(),
+        "endpoint_url": item.endpoint_url or None,
+        "model_name": model_name,
+        "batch_size": item.batch_size,
+        "is_active": item.is_active,
+        "priority": item.priority,
+    }
+
+
+def _validation_errors(service_type: str, endpoint_url, api_key, model_name) -> list[str]:  # type: ignore[no-untyped-def]
+    try:
+        _validate(service_type, endpoint_url, api_key, model_name)
+    except HTTPException as exc:
+        detail = exc.detail
+        return [str(d) for d in detail] if isinstance(detail, list) else [str(detail)]
+    return []
+
+
+@router.get(
+    "/export",
+    response_model=ServiceExport,
+    summary="Exporta la configuración de todos los agentes (para copia de seguridad o para otro backend)",
+)
+def export_services(
+    request: Request,
+    include_keys: bool = Query(default=True, description="Incluye las claves completas de cada agente"),
+    db: Session = Depends(get_db),
+) -> ServiceExport:
+    rows = db.execute(select(AgentService).order_by(AgentService.priority, AgentService.id)).scalars().all()
+    items = [
+        ServiceExportItem(
+            name=svc.name,
+            service_type=svc.service_type,  # type: ignore[arg-type]
+            endpoint_url=svc.endpoint_url,
+            api_key=svc.api_key if include_keys else None,
+            model_name=svc.model_name,
+            batch_size=svc.batch_size,
+            is_active=svc.is_active,
+            priority=svc.priority,
+        )
+        for svc in rows
+    ]
+    summary = f"{len(items)} agentes · claves {'incluidas' if include_keys else 'omitidas'}"
+    audit.record_now(
+        "services.export",
+        actor=_request_actor(request),
+        entity_type="agent_services",
+        summary=summary,
+        details={"count": len(items), "include_keys": include_keys},
+    )
+    log.info("Configuración de agentes exportada: %s", summary)
+    return ServiceExport(exported_at=utcnow(), includes_api_keys=include_keys, services=items)
+
+
+@router.post(
+    "/import",
+    response_model=ServiceImportResult,
+    summary="Importa la configuración de agentes de un archivo exportado (sin duplicar los existentes)",
+)
+def import_services(body: ServiceImportIn, request: Request, db: Session = Depends(get_db)) -> ServiceImportResult:
+    existing = db.execute(select(AgentService).order_by(AgentService.priority, AgentService.id)).scalars().all()
+    by_name: dict[tuple[str, str], list[AgentService]] = defaultdict(list)
+    by_key: dict[tuple[str, str], list[AgentService]] = defaultdict(list)
+    for svc in existing:
+        by_name[(svc.service_type, svc.name.strip().casefold())].append(svc)
+        if svc.api_key:
+            by_key[(svc.service_type, svc.api_key)].append(svc)
+    matched: set[int] = set()
+
+    def take(candidates: list[AgentService]) -> AgentService | None:
+        for svc in candidates:
+            if svc.id not in matched:
+                matched.add(svc.id)
+                return svc
+        return None
+
+    errors: list[str] = []
+    items: list[ServiceImportItem] = []
+    created_rows: list[tuple[int, AgentService]] = []
+
+    for index, item in enumerate(body.services, start=1):
+        wanted = _wanted_config(item)
+        target = take(by_name[(item.service_type, str(wanted["name"]).casefold())])
+        if target is None and item.api_key:
+            target = take(by_key[(item.service_type, item.api_key)])
+
+        if target is not None:
+            changes = [field for field in _CONFIG_FIELDS if getattr(target, field) != wanted[field]]
+            for field in changes:
+                setattr(target, field, wanted[field])
+            if item.api_key and item.api_key != target.api_key:
+                target.api_key = item.api_key
+                changes.append("api_key")
+            problems = _validation_errors(target.service_type, target.endpoint_url, target.api_key, target.model_name)
+            items.append(
+                ServiceImportItem(
+                    name=target.name,
+                    service_type=target.service_type,  # type: ignore[arg-type]
+                    action="updated" if changes else "unchanged",
+                    id=target.id,
+                    changes=changes,
+                )
+            )
+        else:
+            problems = _validation_errors(item.service_type, wanted["endpoint_url"], item.api_key, wanted["model_name"])
+            svc = AgentService(service_type=item.service_type, api_key=item.api_key, quota_date=today_key(), **wanted)
+            db.add(svc)
+            created_rows.append((len(items), svc))
+            items.append(
+                ServiceImportItem(name=svc.name, service_type=item.service_type, action="created")  # type: ignore[arg-type]
+            )
+        errors.extend(f"#{index} {wanted['name']}: {problem}" for problem in problems)
+
+    if body.mode == "replace":
+        for svc in existing:
+            if svc.id not in matched:
+                items.append(
+                    ServiceImportItem(
+                        name=svc.name, service_type=svc.service_type, action="deleted", id=svc.id  # type: ignore[arg-type]
+                    )
+                )
+                db.delete(svc)
+
+    if errors:
+        db.rollback()
+        log.warning("Importación de agentes rechazada: %s", "; ".join(errors)[:300])
+        raise HTTPException(422, detail=errors)
+
+    counts = {action: sum(1 for i in items if i.action == action) for action in ("created", "updated", "unchanged", "deleted")}
+    if body.dry_run:
+        db.rollback()
+    else:
+        db.commit()
+        for position, svc in created_rows:
+            items[position].id = svc.id
+        summary = (
+            f"{counts['created']} creados · {counts['updated']} actualizados · "
+            f"{counts['unchanged']} sin cambios · {counts['deleted']} eliminados ({body.mode})"
+        )
+        audit.record_now(
+            "services.import",
+            actor=_request_actor(request),
+            entity_type="agent_services",
+            summary=summary,
+            details={"mode": body.mode, **counts, "names": [i.name for i in items if i.action != "unchanged"][:50]},
+        )
+        log.info("Configuración de agentes importada: %s", summary)
+
+    return ServiceImportResult(mode=body.mode, dry_run=body.dry_run, items=items, **counts)
 
 
 @router.get("/{service_id}", response_model=ServiceOut)

@@ -143,7 +143,8 @@ lleva el mismo comando, por si algún día se borra el Start Command del panel.
 | `OPTOUT_TOKEN_SECRET` | aleatoria de 64 caracteres (generada): firma de los enlaces de baja |
 | `SUPPRESSION_WEBHOOK_SECRET` | aleatoria de 64 caracteres (generada): webhook de bajas firmado (`X-Signature`) |
 | `PUBLIC_BASE_URL` | `https://${{RAILWAY_PUBLIC_DOMAIN}}` |
-| `CORS_ORIGINS` | `https://nexus-publicity-manager.vercel.app,http://localhost:5173,http://127.0.0.1:5173` |
+| `CORS_ORIGINS` | `https://publicity-ton-front.vercel.app,http://localhost:5173,http://127.0.0.1:5173` |
+| `CORS_ORIGIN_REGEX` | orígenes locales/LAN (por defecto) + `https://publicity-ton-front(-…)?.vercel.app` (despliegues *preview* de Vercel) |
 | `DB_AUTO_MIGRATE` | `true` |
 | `OPTOUT_ENFORCE_ON_INGEST` | `true` |
 | `OPTOUT_BLOCK_COMPANY_DOMAINS` | `true` |
@@ -155,7 +156,8 @@ lleva el mismo comando, por si algún día se borra el Start Command del panel.
 
 Los valores de las claves se leen en *Publicity-Ton-Back → Variables* (o `railway variables`).
 `OPTOUT_DATABASE_URL` no se define: vacía significa misma base con esquema `optout` y triggers.
-Si el panel publicado en Vercel usa otro dominio, añádelo a `CORS_ORIGINS`.
+El panel (`publicity-ton-front` en Vercel) solo necesita `VITE_API_URL=https://publicity-ton-back-production.up.railway.app`.
+Si le pones un dominio propio, añádelo a `CORS_ORIGINS`.
 
 ### Primer administrador
 Mientras no exista ningún admin:

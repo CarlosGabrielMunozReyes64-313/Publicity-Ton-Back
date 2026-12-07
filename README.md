@@ -208,6 +208,8 @@ Cuerpo que reciben los webhooks (n8n/Make/Zapier/Botpress):
 | POST | `/api/services/{id}/test` | Prueba de conexión con una página de ejemplo |
 | POST | `/api/services/test-config` | Prueba una URL/clave **sin guardarla** (mismo cuerpo que crear; `service_id` opcional para reutilizar la clave guardada) |
 | DELETE | `/api/services/{id}` | Eliminar |
+| GET | `/api/services/export` | Exporta la configuración de todos los agentes (`?include_keys=false` para omitir las claves). Solo admin |
+| POST | `/api/services/import` | Importa un archivo exportado: `mode=merge` (crea/actualiza sin duplicar) o `replace` (además elimina los que no están); `dry_run=true` = vista previa. Todo o nada |
 | GET | `/api/logs` | Logs del backend: `since_id`, `limit`, `level=INFO,WARN,ERROR`, `category=rotation,webhook,crm,audit…` |
 | GET | `/api/logs/stream` | Logs en tiempo real por Server-Sent Events (`since_id`, `backlog`, `Last-Event-ID`) |
 | DELETE | `/api/logs` | Limpia el buffer de logs del backend |

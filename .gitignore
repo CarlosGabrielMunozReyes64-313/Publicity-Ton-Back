@@ -11,3 +11,6 @@ contacts_storage.db
 *.db-journal
 .webhook_api_key
 .auth_jwt_secret
+
+# Exportaciones de agentes del panel (contienen claves)
+publicity-ton-agentes-*.json

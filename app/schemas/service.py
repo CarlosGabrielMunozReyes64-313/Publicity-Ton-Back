@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.constants import ServiceType
 
@@ -108,3 +108,76 @@ class ServiceTestResult(BaseModel):
 
 class BulkResetResult(BaseModel):
     reset: int
+
+
+# --------------------------------------------------------------------------- #
+# Exportar / importar la configuración de los agentes
+# --------------------------------------------------------------------------- #
+EXPORT_FORMAT = "publicity-ton/agent-services"
+EXPORT_VERSION = 1
+MAX_IMPORT_SERVICES = 200
+
+
+class ServiceExportItem(ServiceCreate):
+    """Un agente tal como se guarda en el archivo (sin contadores ni estado de cuota)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+
+class ServiceExport(BaseModel):
+    format: str = EXPORT_FORMAT
+    version: int = EXPORT_VERSION
+    exported_at: datetime
+    includes_api_keys: bool
+    services: list[ServiceExportItem]
+
+
+class ServiceImportIn(BaseModel):
+    """Acepta el archivo exportado tal cual (los campos extra, como `connection`, se ignoran).
+
+    - `merge` (por defecto): crea los agentes que faltan y actualiza los que ya existen.
+      Un agente existente se reconoce por tipo + nombre (o, si cambió de nombre, por tipo + clave).
+      Si el archivo no trae la clave de un agente existente, se conserva la guardada.
+    - `replace`: igual que `merge` y además elimina los agentes que no están en el archivo.
+    - `dry_run`: calcula el resultado sin guardar nada.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    format: str | None = None
+    version: int | None = None
+    services: list[ServiceExportItem] = Field(max_length=MAX_IMPORT_SERVICES)
+    mode: Literal["merge", "replace"] = "merge"
+    dry_run: bool = False
+
+    @field_validator("format")
+    @classmethod
+    def _check_format(cls, value: str | None) -> str | None:
+        if value is not None and value != EXPORT_FORMAT:
+            raise ValueError(f"El archivo no es una exportación de agentes de Publicity-Ton ({EXPORT_FORMAT})")
+        return value
+
+    @field_validator("version")
+    @classmethod
+    def _check_version(cls, value: int | None) -> int | None:
+        if value is not None and value > EXPORT_VERSION:
+            raise ValueError(f"El archivo es de una versión más nueva ({value}); actualiza el backend")
+        return value
+
+
+class ServiceImportItem(BaseModel):
+    name: str
+    service_type: ServiceType
+    action: Literal["created", "updated", "unchanged", "deleted"]
+    id: int | None = None
+    changes: list[str] = Field(default_factory=list)
+
+
+class ServiceImportResult(BaseModel):
+    mode: Literal["merge", "replace"]
+    dry_run: bool
+    created: int
+    updated: int
+    unchanged: int
+    deleted: int
+    items: list[ServiceImportItem]

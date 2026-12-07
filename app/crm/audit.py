@@ -12,6 +12,7 @@ Acciones registradas (campo `action`):
     suppression.create · suppression.import · suppression.delete · suppression.resync
     ingest.blocked · scrape.blocked · contacts.purge_suppressed
     crm.import (CLI: datos traídos de la base del antiguo microservicio CRM)
+    services.export · services.import (configuración de los agentes; nunca se guardan las claves)
 """
 
 from __future__ import annotations
