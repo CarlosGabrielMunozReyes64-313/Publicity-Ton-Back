@@ -120,6 +120,13 @@ class Contact(Base):
     # Se marca al registrar la baja y se excluye de las exportaciones salvo que se pida.
     suppressed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     suppressed_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Clasificación de prospectos (app/core/classify.py): país ISO-2 (o HISP), sector del negocio,
+    # nivel del perfil Parze (A/B/C) y de dónde salió: "profile" (agente local), "inferred"
+    # (deducido del dominio, el teléfono o la página) o "none". NULL = aún sin clasificar.
+    country: Mapped[str | None] = mapped_column(String(8), nullable=True, index=True)
+    sector: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    prospect_level: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    class_source: Mapped[str | None] = mapped_column(String(10), nullable=True)
 
     @property
     def is_suppressed(self) -> bool:

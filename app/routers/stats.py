@@ -3,10 +3,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.constants import EXTRACTORS, INTERNAL_ORIGIN, SERVICE_ORIGINS
+from app.core.classify import UNKNOWN
 from app.database import get_db, get_optout_db
 from app.models import AgentService, Contact
 from app.models_optout import ExcludedContact
@@ -48,6 +49,17 @@ def get_stats(db: Session = Depends(get_db), odb: Session = Depends(get_optout_d
     ).all():
         by_extractor[extractor] = count
 
+    by_country: dict[str, int] = {}
+    for country, count in db.execute(select(Contact.country, func.count(Contact.id)).group_by(Contact.country)).all():
+        by_country[country or UNKNOWN] = by_country.get(country or UNKNOWN, 0) + count
+    by_sector: dict[str, int] = {}
+    for sector, count in db.execute(select(Contact.sector, func.count(Contact.id)).group_by(Contact.sector)).all():
+        by_sector[sector or UNKNOWN] = by_sector.get(sector or UNKNOWN, 0) + count
+    pending = db.scalar(select(func.count(Contact.id)).where(Contact.class_source.is_(None))) or 0
+    classified = db.scalar(
+        select(func.count(Contact.id)).where(or_(Contact.country.is_not(None), Contact.sector.is_not(None)))
+    ) or 0
+
     total_services = db.scalar(select(func.count(AgentService.id))) or 0
     active_services = db.scalar(select(func.count(AgentService.id)).where(AgentService.is_active.is_(True))) or 0
     exhausted_services = db.scalar(
@@ -73,4 +85,8 @@ def get_stats(db: Session = Depends(get_db), odb: Session = Depends(get_optout_d
         by_extractor=by_extractor,
         suppressed_contacts=db.scalar(select(func.count(Contact.id)).where(Contact.suppressed_at.is_not(None))) or 0,
         optout_entries=odb.scalar(select(func.count(ExcludedContact.id))) or 0,
+        by_country=by_country,
+        by_sector=by_sector,
+        classified_contacts=classified,
+        classification_pending=pending,
     )

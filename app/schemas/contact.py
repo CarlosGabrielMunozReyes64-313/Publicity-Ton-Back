@@ -19,6 +19,11 @@ class ContactOut(BaseModel):
     suppressed: bool = False
     suppressed_at: datetime | None = None
     suppressed_reason: str | None = None
+    # Clasificación: país ISO-2 (o HISP), sector, nivel Parze y origen ("profile" | "inferred" | "none")
+    country: str | None = None
+    sector: str | None = None
+    prospect_level: str | None = None
+    class_source: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -29,6 +34,8 @@ class ContactOut(BaseModel):
                 "service_origin": data.service_origin, "batch_id": data.batch_id, "extracted_by": data.extracted_by,
                 "created_at": data.created_at, "suppressed": data.suppressed_at is not None,
                 "suppressed_at": data.suppressed_at, "suppressed_reason": data.suppressed_reason,
+                "country": data.country, "sector": data.sector, "prospect_level": data.prospect_level,
+                "class_source": data.class_source,
             }
         return data
 
@@ -59,3 +66,8 @@ class StatsOut(BaseModel):
     # Módulo CRM: contactos recolectados que están en la lista de exclusión (no se exportan)
     suppressed_contacts: int = 0
     optout_entries: int = 0
+    # Clasificación por país y sector ("unknown" = sin clasificar)
+    by_country: dict[str, int] = {}
+    by_sector: dict[str, int] = {}
+    classified_contacts: int = 0
+    classification_pending: int = 0  # contactos antiguos que el servidor aún está clasificando

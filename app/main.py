@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import auth_secret_from_env, get_webhook_api_keys, settings, webhook_key_from_env
+from app.core.backfill import start_background_backfill, stop_background_backfill
 from app.core.logbus import get_logger, install_log_capture, install_shutdown_signal_hook, logbus
 from app.core.orchestrator import orchestrator
 from app.crm import CRM_LEGACY_PREFIXES, CRM_PREFIX
@@ -89,6 +90,8 @@ async def lifespan(_app: FastAPI):
         if len(settings.suppression_webhook_secret) < 32:
             crm_logger.warning("SUPPRESSION_WEBHOOK_SECRET tiene menos de 32 caracteres: usa uno más largo")
         crm_logger.info("Webhook de bajas firmado (X-Signature) activo en %s/suppressions/decline", CRM_PREFIX)
+    if settings.classify_backfill_on_startup:
+        start_background_backfill()
     if settings.cors_allow_all:
         logger.warning("CORS abierto a cualquier origen (CORS_ALLOW_ALL=true)")
     else:
@@ -99,6 +102,7 @@ async def lifespan(_app: FastAPI):
         )
     yield
     logger.info("Servidor detenido")
+    stop_background_backfill()
     logbus.close_subscribers()
     await orchestrator.shutdown()
 

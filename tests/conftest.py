@@ -25,6 +25,7 @@ os.environ["BLOCK_PRIVATE_NETWORKS"] = "false"
 os.environ["OPTOUT_PUBLIC_UNSUBSCRIBE_ENABLED"] = "true"
 os.environ["SUPPRESSION_WEBHOOK_SECRET"] = "test-suppression-secret-" + "s" * 20
 os.environ["OPTOUT_DOMAIN_CACHE_SECONDS"] = "60"
+os.environ["CLASSIFY_BACKFILL_ON_STARTUP"] = "false"  # las pruebas llaman a classify_existing directamente
 
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402

@@ -4,6 +4,7 @@
     python -m app.cli db-status                     # muestra la configuración y las tablas
     python -m app.cli create-admin --email a@b.co --name "Ana Admin"
     python -m app.cli check-optout ventas@empresa.co
+    python -m app.cli classify-contacts [--all]     # clasifica por país y sector los contactos sin clasificar
 
 Módulo CRM integrado:
     python -m app.cli crm-import --from-url postgresql://u:p@host/publicity_crm [--dry-run]
@@ -102,6 +103,20 @@ def _check_optout(args: argparse.Namespace) -> int:
     excluded = is_email_excluded(args.email)
     print(f"{args.email}: {'EXCLUIDO (no enviar publicidad)' if excluded else 'no está en la lista'}")
     return 1 if excluded else 0
+
+
+def _classify_contacts(args: argparse.Namespace) -> int:
+    from app.core.backfill import classify_existing
+    from app.database import init_db
+
+    init_db(apply_schema=False)
+
+    def progress(done: int, total: int) -> None:
+        print(f"\r  {done} de {total} contactos", end="", flush=True)
+
+    done = classify_existing(reclassify_all=args.all, progress=progress)
+    print(f"\nListo: {done} contactos clasificados por país y sector.")
+    return 0
 
 
 def _crm_import(args: argparse.Namespace) -> int:
@@ -212,6 +227,10 @@ def main(argv: list[str] | None = None) -> int:
     check = sub.add_parser("check-optout", help="¿Este correo está en la lista de exclusión?")
     check.add_argument("email")
     check.set_defaults(func=_check_optout)
+
+    classify = sub.add_parser("classify-contacts", help="Clasifica los contactos por país y sector")
+    classify.add_argument("--all", action="store_true", help="Volver a clasificar también los ya clasificados")
+    classify.set_defaults(func=_classify_contacts)
 
     crm_import = sub.add_parser("crm-import", help="Importa usuarios, contactos y bajas de una base del antiguo CRM")
     crm_import.add_argument("--from-url", required=True, help="URL PostgreSQL de la base del CRM (Node/Prisma)")

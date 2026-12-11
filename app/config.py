@@ -229,6 +229,12 @@ class Settings:
         default_factory=lambda: os.getenv("COZE_DEFAULT_URL", "https://api.coze.com/v1/workflow/run")
     )
 
+    # Clasificación por país y sector: completa en segundo plano, al arrancar, los contactos
+    # guardados antes de que existiera (los nuevos se clasifican al guardarse)
+    classify_backfill_on_startup: bool = field(
+        default_factory=lambda: _env_bool("CLASSIFY_BACKFILL_ON_STARTUP", True)
+    )
+
     # Webhook
     max_contacts_per_ingest: int = field(default_factory=lambda: _env_int("MAX_CONTACTS_PER_INGEST", 5000))
 

@@ -126,6 +126,10 @@ Publicity-Ton-Back/
 | `batch_id` | Lote de origen |
 | `extracted_by` | Solo motor interno: servicio que validó el dato (`gemini`, `n8n`, …, `regex`) |
 | `created_at` | Fecha UTC |
+| `country` | País ISO-2 (`CO`, `MX`, `ES`…; `HISP` = hispano sin identificar) |
+| `sector` | Sector del negocio (`ferreterias`, `restaurantes`, `droguerias`…) |
+| `prospect_level` | Nivel del perfil Parze (`A`, `B`, `C`) cuando lo envía el agente local |
+| `class_source` | `profile` (perfil del agente local), `inferred` (deducido), `none` (sin datos) |
 
 **Deduplicación estricta** (en webhook y motor interno):
 
@@ -135,6 +139,16 @@ Publicity-Ton-Back/
 - Además, un índice único `coalesce(email,'') + coalesce(phone,'')` protege a nivel de SQLite.
 
 Cada ingesta devuelve `saved` (nuevos) e `ignored_duplicates` (omitidos).
+
+### Clasificación por país y sector (`app/core/classify.py`)
+
+Cada contacto se clasifica al guardarse:
+
+1. **Perfil del agente local**: si el lote es `parze-<nivel>-<país>-<sector>` (p. ej. `parze-A-MX-ferreterias`), se toma tal cual (`class_source = profile`).
+2. **Deducción** (`class_source = inferred`): país por el dominio de la página o del correo (`.co`, `.com.mx`, `.es`…) y por el prefijo del teléfono (`+57`, `+52`…); sector por las palabras del dominio, del correo y de la ruta. En el motor de scraping, además, por el título y el texto de la página.
+3. Si no hay pistas: «Sin clasificar» (`class_source = none`).
+
+Los contactos anteriores se clasifican solos en segundo plano al arrancar el servidor (`CLASSIFY_BACKFILL_ON_STARTUP`), o a mano con `python -m app.cli classify-contacts` (`--all` vuelve a clasificar todos). `GET /api/contacts` y `GET /api/contacts/export` aceptan `country`, `sector` y `level` (`unknown` = sin clasificar), y `GET /api/stats` devuelve `by_country` y `by_sector`.
 
 ### Tabla `agent_services`
 

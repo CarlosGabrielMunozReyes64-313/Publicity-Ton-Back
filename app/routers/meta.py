@@ -7,6 +7,7 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.constants import EXTRACTORS, SERVICE_ORIGINS, SERVICE_TYPES, WEBHOOK_ORIGINS
+from app.core import classify
 from app.core.orchestrator import orchestrator
 from app.database import describe_layout, engine, optout_engine
 
@@ -70,6 +71,8 @@ def meta() -> dict:
         "service_types": list(SERVICE_TYPES),
         "extractors": list(EXTRACTORS),
         "scrape_running": orchestrator.is_running,
+        # Clasificación de contactos: nombres de países y sectores para el panel
+        "classification": classify.catalog(),
         "defaults": {
             "batch_size": settings.default_batch_size,
             "max_batch_size": settings.max_batch_size,

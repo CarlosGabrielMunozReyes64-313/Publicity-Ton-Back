@@ -272,6 +272,8 @@ def _ensure_indexes() -> None:
     """Índices de columnas añadidas después (create_all no los crea en tablas existentes)."""
     statements = [
         "CREATE INDEX IF NOT EXISTS ix_contacts_suppressed_at ON contacts (suppressed_at)",
+        "CREATE INDEX IF NOT EXISTS ix_contacts_country ON contacts (country)",
+        "CREATE INDEX IF NOT EXISTS ix_contacts_sector ON contacts (sector)",
     ]
     if not is_postgres(optout_engine):
         statements_optout = ["CREATE INDEX IF NOT EXISTS ix_excluded_contacts_phone_key ON excluded_contacts (phone_key)"]

@@ -29,6 +29,7 @@ from sqlalchemy import or_, select, update
 
 from app.config import settings
 from app.constants import INTERNAL_ORIGIN, REGEX_EXTRACTOR
+from app.core.classify import classify_page
 from app.core.extractor import PageData, build_ai_context
 from app.core.fetcher import PageFetcher, build_fetch_client
 from app.core.logbus import get_logger
@@ -691,11 +692,13 @@ class ScraperOrchestrator:
                         job.job_id, service.name, discarded, item.url,
                     )
 
-        # 3) Guardado con deduplicación (y filtro de la lista de exclusión)
+        # 3) Guardado con deduplicación (y filtro de la lista de exclusión). El texto de la página
+        #    sirve de pista para clasificar los contactos por país y sector.
+        hint = classify_page(page.final_url, page.title, page.text) if contacts else None
         try:
             result = await asyncio.to_thread(
                 save_contacts, contacts, service_origin=INTERNAL_ORIGIN, batch_id=batch_id,
-                default_source_url=page.final_url, extracted_by=extractor,
+                default_source_url=page.final_url, extracted_by=extractor, hint=hint,
             )
         except SuppressionUnavailable:
             return self._fail_compliance(job, item, state, service)

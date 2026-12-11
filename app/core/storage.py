@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.classify import Classification, classify_contact
 from app.core.normalizer import NormalizedContact
 from app.crm.guard import filter_contacts
 from app.database import SessionLocal
@@ -67,7 +68,11 @@ def save_contacts(
     extracted_by: str | None = None,
     dry_run: bool = False,
     db: Session | None = None,
+    hint: Classification | None = None,
 ) -> SaveResult:
+    """Guarda contactos nuevos. Cada uno se clasifica por país y sector (`app.core.classify`):
+    con el perfil Parze del lote si lo trae, o deducido de la URL, el correo, el teléfono y
+    `hint` (pista de la página que calcula el motor de scraping)."""
     result = SaveResult()
     items = list(contacts)
     if not items:
@@ -107,13 +112,21 @@ def save_contacts(
                 result.saved += 1
                 if dry_run:
                     continue
+                source_url = contact.source_url or default_source_url
+                profile = classify_contact(
+                    email=contact.email, phone=contact.phone, source_url=source_url, batch_id=batch_id, hint=hint
+                )
                 row = Contact(
                     email=contact.email,
                     phone=contact.phone,
-                    source_url=contact.source_url or default_source_url,
+                    source_url=source_url,
                     service_origin=service_origin,
                     batch_id=batch_id,
                     extracted_by=extracted_by,
+                    country=profile.country,
+                    sector=profile.sector,
+                    prospect_level=profile.level,
+                    class_source=profile.source,
                 )
                 session.add(row)
                 pending.append(row)
@@ -139,6 +152,10 @@ def save_contacts(
                                     service_origin=row.service_origin,
                                     batch_id=row.batch_id,
                                     extracted_by=row.extracted_by,
+                                    country=row.country,
+                                    sector=row.sector,
+                                    prospect_level=row.prospect_level,
+                                    class_source=row.class_source,
                                 )
                             )
                         result.saved += 1

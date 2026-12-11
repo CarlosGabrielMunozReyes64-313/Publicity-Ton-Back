@@ -15,6 +15,7 @@ from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.constants import ServiceOrigin
+from app.core.classify import UNKNOWN
 from app.core.logbus import get_logger
 from app.database import SessionLocal, get_db
 from app.models import Contact
@@ -27,7 +28,10 @@ log = get_logger("contacts")
 SortField = Literal["created_at", "email", "phone", "service_origin", "id"]
 HasFilter = Literal["email", "phone", "both"]
 
-_EXPORT_FIELDS = ["id", "email", "phone", "source_url", "service_origin", "batch_id", "extracted_by", "created_at"]
+_EXPORT_FIELDS = [
+    "id", "email", "phone", "source_url", "service_origin", "batch_id", "extracted_by", "created_at",
+    "country", "sector", "prospect_level", "class_source",
+]
 
 
 def _filtered(
@@ -37,6 +41,9 @@ def _filtered(
     batch_id: str | None,
     has: str | None,
     suppressed: bool | None = None,
+    country: str | None = None,
+    sector: str | None = None,
+    level: str | None = None,
 ) -> Select:
     if q and q.strip():
         term = q.strip()
@@ -60,6 +67,14 @@ def _filtered(
         stmt = stmt.where(Contact.phone.is_not(None))
     elif has == "both":
         stmt = stmt.where(Contact.email.is_not(None), Contact.phone.is_not(None))
+    if country:
+        value = country.strip()
+        stmt = stmt.where(Contact.country.is_(None) if value == UNKNOWN else Contact.country == value.upper())
+    if sector:
+        value = sector.strip()
+        stmt = stmt.where(Contact.sector.is_(None) if value == UNKNOWN else Contact.sector == value.lower())
+    if level:
+        stmt = stmt.where(Contact.prospect_level == level.strip().upper())
     if suppressed is True:
         stmt = stmt.where(Contact.suppressed_at.is_not(None))
     elif suppressed is False:
@@ -84,11 +99,14 @@ def list_contacts(
     suppressed: bool | None = Query(
         None, description="true: solo los que están en la lista de exclusión · false: solo los no excluidos"
     ),
+    country: str | None = Query(None, max_length=8, description="Código del país (CO, MX…) o 'unknown'"),
+    sector: str | None = Query(None, max_length=40, description="Sector (ferreterias, restaurantes…) o 'unknown'"),
+    level: str | None = Query(None, max_length=8, description="Nivel del perfil Parze (A, B, C)"),
     sort: SortField = Query("created_at"),
     order: Literal["asc", "desc"] = Query("desc"),
     db: Session = Depends(get_db),
 ) -> ContactPage:
-    base = _filtered(select(Contact), q, service_origin, batch_id, has, suppressed)
+    base = _filtered(select(Contact), q, service_origin, batch_id, has, suppressed, country, sector, level)
     total = db.scalar(select(func.count()).select_from(base.subquery())) or 0
     pages = max(1, math.ceil(total / page_size)) if total else 1
     rows = db.execute(_ordered(base, sort, order).offset((page - 1) * page_size).limit(page_size)).scalars().all()
@@ -111,6 +129,10 @@ def _row_dict(row: Contact, include_suppressed: bool = False) -> dict:
         "batch_id": row.batch_id,
         "extracted_by": row.extracted_by,
         "created_at": row.created_at.isoformat().replace("+00:00", "Z") if row.created_at else None,
+        "country": row.country,
+        "sector": row.sector,
+        "prospect_level": row.prospect_level,
+        "class_source": row.class_source,
     }
     if include_suppressed:
         data["suppressed_at"] = row.suppressed_at.isoformat().replace("+00:00", "Z") if row.suppressed_at else None
@@ -128,10 +150,15 @@ def export_contacts(
     include_suppressed: bool = Query(
         False, description="Incluir los contactos que están en la lista de exclusión (por defecto se omiten)"
     ),
+    country: str | None = Query(None, max_length=8),
+    sector: str | None = Query(None, max_length=40),
+    level: str | None = Query(None, max_length=8),
 ) -> StreamingResponse:
     suppressed_filter = None if include_suppressed else False
     stmt = _ordered(
-        _filtered(select(Contact), q, service_origin, batch_id, has, suppressed_filter), "created_at", "desc"
+        _filtered(select(Contact), q, service_origin, batch_id, has, suppressed_filter, country, sector, level),
+        "created_at",
+        "desc",
     )
     fields = _EXPORT_FIELDS + (["suppressed_at", "suppressed_reason"] if include_suppressed else [])
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -169,6 +196,7 @@ def export_contacts(
         f"{k}={v}"
         for k, v in {
             "q": q, "origen": service_origin, "lote": batch_id, "tipo": has,
+            "país": country, "sector": sector, "nivel": level,
             "con_excluidos": "sí" if include_suppressed else None,
         }.items()
         if v
