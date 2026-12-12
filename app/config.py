@@ -234,6 +234,10 @@ class Settings:
     classify_backfill_on_startup: bool = field(
         default_factory=lambda: _env_bool("CLASSIFY_BACKFILL_ON_STARTUP", True)
     )
+    # Rutas de envío: el motor corre siempre (salvo MAIL_ENGINE_ENABLED=false) pero solo envía
+    # cuando se enciende desde el panel. Revisa cada MAIL_TICK_SECONDS.
+    mail_engine_enabled: bool = field(default_factory=lambda: _env_bool("MAIL_ENGINE_ENABLED", True))
+    mail_tick_seconds: int = field(default_factory=lambda: max(5, _env_int("MAIL_TICK_SECONDS", 15)))
 
     # Webhook
     max_contacts_per_ingest: int = field(default_factory=lambda: _env_int("MAX_CONTACTS_PER_INGEST", 5000))

@@ -150,6 +150,32 @@ Cada contacto se clasifica al guardarse:
 
 Los contactos anteriores se clasifican solos en segundo plano al arrancar el servidor (`CLASSIFY_BACKFILL_ON_STARTUP`), o a mano con `python -m app.cli classify-contacts` (`--all` vuelve a clasificar todos). `GET /api/contacts` y `GET /api/contacts/export` aceptan `country`, `sector` y `level` (`unknown` = sin clasificar), y `GET /api/stats` devuelve `by_country` y `by_sector`.
 
+### Rutas de envío de correos (`app/mail/`)
+
+Pestaña **Envíos** del panel. Cada **ruta** apunta a un sector, unos países y unos niveles, con sus
+buzones (SMTP), su horario y sus **pasos**. Cada paso es un correo con hasta 3 botones; cada botón
+lleva a otro paso o termina la ruta, y cada paso puede decir «si no hace clic en N días → paso X».
+
+- **Orden**: nivel A → B → C → D → sin nivel y, dentro de cada nivel, del contacto más antiguo al más nuevo.
+- **Ritmo**: cada buzón envía como máximo su límite diario (últimas 24 h) con una pausa entre correos.
+  Los seguimientos (clics y «si no responde») van antes que los contactos nuevos.
+- **Un correo, una ruta**: cada dirección entra una sola vez (`mail_enrollments.email` único).
+- **Bajas**: cada correo lleva `List-Unsubscribe` + `List-Unsubscribe-Post` (baja en un clic) y un
+  enlace de baja en el pie, con la dirección física de la ruta. Antes de cada envío se consulta la
+  lista de exclusión. Los clientes (`cliente`, `red`) nunca reciben prospección.
+- **Botones**: `GET /api/mail/r/{token}` muestra «Confirmar» y el `POST` registra la respuesta (los
+  antivirus que solo abren enlaces no cuentan como clic).
+- **Rebotes**: un rechazo 5xx del servidor marca el contacto como rebotado. Tres fallos seguidos de un
+  buzón lo ponen en pausa 30 min.
+- **Varios contenedores**: un cerrojo de Postgres (`pg_try_advisory_lock`) evita envíos dobles durante un despliegue.
+
+API (`X-Admin-Key` o rol admin/operator): `GET|PUT /api/mail/status`, `/api/mail/senders` (+ `/{id}/test`),
+`/api/mail/routes` (+ `/{id}/preview`, `/{id}/test`, `/{id}/stats`), `GET /api/mail/events`,
+`GET /api/mail/enrollments` (+ `/export` en CSV, `/{id}/mark`).
+
+Prueba local sin enviar nada de verdad: [Mailpit](https://mailpit.axllent.org/) (`mailpit` y buzón
+SMTP `localhost:1025`, seguridad «ninguna»; los correos se ven en http://localhost:8025).
+
 ### Tabla `agent_services`
 
 `id`, `name`, `service_type` (`n8n`, `dify`, `make`, `zapier`, `coze`, `botpress`, `gemini`, `openai_compatible`), `endpoint_url`, `api_key`, `model_name`, `batch_size` (por defecto **10**), `is_active`, `daily_limit_reached`, `requests_count` y campos operativos (`priority`, `total_requests`, `consecutive_failures`, `last_error`, `last_used_at`, `limit_reached_at`, `quota_date`, `created_at`, `updated_at`).
@@ -348,4 +374,4 @@ Un solo worker: el orquestador guarda el trabajo en memoria.
 
 ## Uso responsable
 
-El sistema está pensado para almacenamiento privado de datos de contacto publicados abiertamente (sin envío masivo ni distribución). Por defecto respeta `robots.txt`, se identifica con un User-Agent propio, bloquea redes privadas y solo guarda correos y teléfonos. Verifica que el uso que hagas de los datos cumpla la normativa de protección de datos aplicable en tu país y los términos de los sitios consultados.
+El sistema guarda datos de contacto publicados abiertamente. Las rutas de envío están apagadas por defecto y solo envían con un enlace de baja que funcione, dirección física y lista de exclusión. Por defecto respeta `robots.txt`, se identifica con un User-Agent propio, bloquea redes privadas y solo guarda correos y teléfonos. Verifica que el uso que hagas de los datos cumpla la normativa de protección de datos aplicable en tu país y los términos de los sitios consultados.

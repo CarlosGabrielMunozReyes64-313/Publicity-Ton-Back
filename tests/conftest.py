@@ -26,6 +26,7 @@ os.environ["OPTOUT_PUBLIC_UNSUBSCRIBE_ENABLED"] = "true"
 os.environ["SUPPRESSION_WEBHOOK_SECRET"] = "test-suppression-secret-" + "s" * 20
 os.environ["OPTOUT_DOMAIN_CACHE_SECONDS"] = "60"
 os.environ["CLASSIFY_BACKFILL_ON_STARTUP"] = "false"  # las pruebas llaman a classify_existing directamente
+os.environ["MAIL_ENGINE_ENABLED"] = "false"  # las pruebas llaman a mail.engine.run_once directamente
 
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402

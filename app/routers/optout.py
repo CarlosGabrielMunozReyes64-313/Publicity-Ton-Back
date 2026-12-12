@@ -425,6 +425,12 @@ def unsubscribe_confirm(
         )
     except ValueError as exc:
         raise api_error(status.HTTP_400_BAD_REQUEST, "INVALID_LINK", "El enlace de baja no es válido") from exc
+    try:
+        from app.mail.engine import on_unsubscribe
+
+        on_unsubscribe(email)  # detiene su ruta de envío al instante
+    except Exception:  # noqa: BLE001 - la baja ya quedó registrada; el motor lo revisa antes de enviar
+        log.exception("No se pudo detener la ruta de envío de %s", email)
     return _page(
         "Listo, no recibirás más publicidad",
         f"<p><strong>{html.escape(email)}</strong> quedó en nuestra lista de exclusión.</p>"

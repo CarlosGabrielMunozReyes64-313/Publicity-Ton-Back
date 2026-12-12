@@ -231,6 +231,7 @@ def init_db(apply_schema: bool | None = None) -> None:
     `apply_schema=None` respeta DB_AUTO_MIGRATE; la CLI pasa False porque ya lo aplicó.
     """
     from app import models, models_optout  # noqa: F401  (registra los modelos)
+    from app.mail import models as mail_models  # noqa: F401  (rutas de envío)
 
     if settings.db_auto_migrate if apply_schema is None else apply_schema:
         for line in apply_postgres_schema():

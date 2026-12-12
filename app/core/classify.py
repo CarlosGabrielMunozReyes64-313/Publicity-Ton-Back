@@ -421,3 +421,17 @@ def classify_contact(
 def catalog() -> dict:
     """Catálogo para el panel (/api/meta)."""
     return {"countries": COUNTRY_NAMES, "sectors": SECTOR_LABELS, "unknown": UNKNOWN}
+
+
+def countryName_es(code: str | None) -> str:
+    """Nombre del país para mostrar (o el código si no está en el catálogo)."""
+    if not code:
+        return ""
+    return COUNTRY_NAMES.get(code, code)
+
+
+def sectorName_es(slug: str | None) -> str:
+    """Nombre del sector para mostrar (o el código legible si no está en el catálogo)."""
+    if not slug:
+        return ""
+    return SECTOR_LABELS.get(slug) or slug.replace("_", " ").replace("-", " ").capitalize()

@@ -15,6 +15,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import auth_secret_from_env, get_webhook_api_keys, settings, webhook_key_from_env
 from app.core.backfill import start_background_backfill, stop_background_backfill
+from app.mail import engine as mail_engine
+from app.mail.router import public_router as mail_public_router, router as mail_router
 from app.core.logbus import get_logger, install_log_capture, install_shutdown_signal_hook, logbus
 from app.core.orchestrator import orchestrator
 from app.crm import CRM_LEGACY_PREFIXES, CRM_PREFIX
@@ -92,6 +94,8 @@ async def lifespan(_app: FastAPI):
         crm_logger.info("Webhook de bajas firmado (X-Signature) activo en %s/suppressions/decline", CRM_PREFIX)
     if settings.classify_backfill_on_startup:
         start_background_backfill()
+    if settings.mail_engine_enabled:
+        mail_engine.start()
     if settings.cors_allow_all:
         logger.warning("CORS abierto a cualquier origen (CORS_ALLOW_ALL=true)")
     else:
@@ -103,6 +107,7 @@ async def lifespan(_app: FastAPI):
     yield
     logger.info("Servidor detenido")
     stop_background_backfill()
+    await mail_engine.stop()
     logbus.close_subscribers()
     await orchestrator.shutdown()
 
@@ -244,6 +249,10 @@ app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(company_contacts.router)
 app.include_router(optout.router)
+
+# Rutas de envío de correos (panel /api/mail + botones públicos /api/mail/r/{token})
+app.include_router(mail_router)
+app.include_router(mail_public_router)
 
 # Módulo CRM integrado (antes microservicio Node/Prisma): /api/crm/* + alias /api/suppressions, /api/admin/users
 include_crm_routers(app)

@@ -38,6 +38,7 @@ CATEGORIES: tuple[str, ...] = (
     "optout",
     "crm",  # módulo CRM: bajas, bloqueos de la ingesta y del scraper, elegibilidad
     "audit",  # bitácora de auditoría (cada evento guardado en audit_events)
+    "mail",  # rutas de envío: correos enviados, clics, rebotes y fallos de los buzones
 )
 
 LEVELS: tuple[str, ...] = ("DEBUG", "INFO", "WARN", "ERROR")
