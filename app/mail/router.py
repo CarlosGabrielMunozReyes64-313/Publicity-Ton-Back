@@ -272,6 +272,18 @@ def _pick_step(route: MailRoute, payload: PreviewIn) -> dict:
     return step
 
 
+@router.post("/preview", response_model=PreviewOut)
+def preview_draft(payload: PreviewIn, db: Session = Depends(get_db)) -> PreviewOut:
+    """Vista previa de un paso de una ruta que aún no se ha guardado."""
+    if payload.step is None:
+        raise api_error(status.HTTP_400_BAD_REQUEST, "NO_STEP", "Falta el paso")
+    recipient = _sample_recipient(db, None)
+    rendered = render.render_step(
+        payload.step.model_dump(), recipient, enrollment_id=0, route_id=0, physical_address=payload.physical_address or ""
+    )
+    return PreviewOut(subject=rendered.subject, html=rendered.html, text=rendered.text, sample_email=recipient.email)
+
+
 @router.post("/routes/{route_id}/preview", response_model=PreviewOut)
 def preview_route(route_id: int, payload: PreviewIn, db: Session = Depends(get_db)) -> PreviewOut:
     route = _get_route(db, route_id)

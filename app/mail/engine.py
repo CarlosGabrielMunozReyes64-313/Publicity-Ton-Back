@@ -54,6 +54,7 @@ FAILURES_BEFORE_PAUSE = 3
 PAUSE_MINUTES = 30
 EMPTY_ROUTE_RECHECK = timedelta(minutes=5)
 SKIPPED = "skipped"  # ya estaba en la lista de exclusión antes del primer correo
+OUTCOME_ES = {"interested": "interesado", "not_interested": "no interesado", "other": "otra respuesta"}
 
 # Se puede sustituir en las pruebas
 transport = smtp.send_message
@@ -556,7 +557,7 @@ def register_click(db: Session, enrollment_id: int, step_key: str, button_key: s
     if already:
         return ClickResult(True, thanks, label)
     outcome = button.get("outcome") or "other"
-    _event(db, EventKind.CLICK, enrollment, step_key=step_key, detail=f"{label} ({outcome})", now=now)
+    _event(db, EventKind.CLICK, enrollment, step_key=step_key, detail=f"{label} ({OUTCOME_ES.get(outcome, outcome)})", now=now)
     enrollment.outcome = outcome
     enrollment.updated_at = now
     can_branch = (

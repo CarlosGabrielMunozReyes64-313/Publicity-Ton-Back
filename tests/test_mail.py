@@ -272,7 +272,7 @@ def test_button_branch_and_no_action_branch(client, outbox):
     stats = client.get(f"/api/mail/routes/{route['id']}/stats").json()
     p1 = next(s for s in stats["steps"] if s["key"] == "p1")
     assert p1["sent"] == 2 and p1["no_action"] == 1
-    assert p1["clicks"] == [{"label": "Sí, quiero saber más (interested)", "count": 1}]
+    assert p1["clicks"] == [{"label": "Sí, quiero saber más (interesado)", "count": 1}]
     interesados = client.get("/api/mail/enrollments", params={"outcome": "interested"}).json()
     assert [i["email"] for i in interesados["items"]] == ["uno@ferre.co"]
     csv_text = client.get("/api/mail/enrollments/export", params={"outcome": "interested"}).text
@@ -353,3 +353,12 @@ def test_manual_mark_stops_route(client, outbox):
     enrollment = _enrollment("respondio@ferre.co")
     response = client.post(f"/api/mail/enrollments/{enrollment.id}/mark", json={"outcome": "interested"})
     assert response.json() == {"ok": True, "status": "finished", "outcome": "interested"}
+
+
+def test_preview_of_unsaved_step(client, outbox):
+    step = ROUTE["steps"][0]
+    response = client.post("/api/mail/preview", json={"step": step, "physical_address": "Calle 1"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["subject"] == "Vende en línea, ferreteriaejemplo.com.co"
+    assert "Calle 1" in body["text"]
