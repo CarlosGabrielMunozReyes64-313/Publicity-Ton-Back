@@ -18,6 +18,7 @@ from app.core.classify import SECTOR_LABELS
 from app.core.errors import api_error
 from app.core.logbus import get_logger
 from app.database import get_db
+from app.chat import codes
 from app.mail import engine, inbox, render
 from app.mail.links import read_button_token
 from app.mail.models import EnrollmentStatus, EventKind, MailEnrollment, MailEvent, MailRoute, MailSender
@@ -317,7 +318,8 @@ def preview_draft(payload: PreviewIn, db: Session = Depends(get_db)) -> PreviewO
         raise api_error(status.HTTP_400_BAD_REQUEST, "NO_STEP", "Falta el paso")
     recipient = _sample_recipient(db, None)
     rendered = render.render_step(
-        payload.step.model_dump(), recipient, enrollment_id=0, route_id=0, physical_address=payload.physical_address or ""
+        payload.step.model_dump(), recipient, enrollment_id=0, route_id=0, physical_address=payload.physical_address or "",
+        chat_links=payload.chat_links if payload.chat_links is not None else True,
     )
     return PreviewOut(subject=rendered.subject, html=rendered.html, text=rendered.text, sample_email=recipient.email)
 
@@ -330,6 +332,7 @@ def preview_route(route_id: int, payload: PreviewIn, db: Session = Depends(get_d
     rendered = render.render_step(
         step, recipient, enrollment_id=0, route_id=route.id,
         physical_address=payload.physical_address if payload.physical_address is not None else route.physical_address,
+        chat_links=payload.chat_links if payload.chat_links is not None else bool(route.chat_links),
     )
     return PreviewOut(subject=rendered.subject, html=rendered.html, text=rendered.text, sample_email=recipient.email)
 
@@ -352,7 +355,8 @@ def _send_test(db: Session, sender: MailSender, step: dict, to: str, *, physical
         raise api_error(status.HTTP_400_BAD_REQUEST, "NO_PUBLIC_URL", "Falta PUBLIC_BASE_URL: los enlaces del correo no funcionarían")
     recipient = _sample_recipient(db, route)
     recipient = render.Recipient(email=to, source_url=recipient.source_url, country=recipient.country, sector=recipient.sector, level=recipient.level)
-    rendered = render.render_step(step, recipient, enrollment_id=0, route_id=route_id, physical_address=physical_address or "")
+    rendered = render.render_step(step, recipient, enrollment_id=0, route_id=route_id, physical_address=physical_address or "",
+                                  chat_links=bool(route.chat_links) if route is not None else False)
     message = render.build_message(rendered, to=to, from_email=sender.from_email, from_name=sender.from_name, reply_to=sender.reply_to)
     message.replace_header("Subject", f"[PRUEBA] {rendered.subject}")
     try:
@@ -590,4 +594,12 @@ def button_confirm(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
     result = engine.register_click(db, enrollment_id, step_key, button_key)
     if not result.ok:
         return _invalid()
-    return _page("¡Gracias!", f"<p>{html.escape(result.thanks)}</p><p><small>Puedes cerrar esta página.</small></p>")
+    chats = codes.chat_links(enrollment_id) if result.outcome == "interested" else []
+    chat_html = (
+        "<p>¿Prefieres hablar ya? Escríbenos por "
+        + " o ".join(f'<a href="{html.escape(url)}">{html.escape(label)}</a>' for label, url in chats)
+        + ".</p>"
+        if chats
+        else ""
+    )
+    return _page("¡Gracias!", f"<p>{html.escape(result.thanks)}</p>{chat_html}<p><small>Puedes cerrar esta página.</small></p>")

@@ -584,7 +584,8 @@ def deliver(db: Session, sender: MailSender, job: Job, now: datetime) -> str:
             db.commit()
             return "unsubscribed"
     rendered = render.render_step(
-        step, job.recipient, enrollment_id=enrollment.id, route_id=route.id, physical_address=route.physical_address
+        step, job.recipient, enrollment_id=enrollment.id, route_id=route.id, physical_address=route.physical_address,
+        chat_links=bool(route.chat_links),
     )
     message = render.build_message(
         rendered, to=enrollment.email, from_email=sender.from_email, from_name=sender.from_name, reply_to=sender.reply_to
@@ -636,6 +637,7 @@ class ClickResult:
     ok: bool
     thanks: str
     label: str
+    outcome: str | None = None
 
 
 def find_button(route: MailRoute | None, step_key: str, button_key: str) -> tuple[dict | None, dict | None]:
@@ -668,7 +670,7 @@ def register_click(db: Session, enrollment_id: int, step_key: str, button_key: s
         ).limit(1)
     )
     if already:
-        return ClickResult(True, thanks, label)
+        return ClickResult(True, thanks, label, button.get("outcome"))
     outcome = button.get("outcome") or "other"
     _event(db, EventKind.CLICK, enrollment, step_key=step_key, detail=f"{label} ({OUTCOME_ES.get(outcome, outcome)})", now=now)
     enrollment.outcome = outcome
@@ -681,7 +683,7 @@ def register_click(db: Session, enrollment_id: int, step_key: str, button_key: s
         _go_to(db, enrollment, route, button.get("next"), now, f"Respondió «{label}»: la ruta termina")
     db.commit()
     log.info("Clic de %s en «%s» (ruta %s, paso %s)", enrollment.email, label, enrollment.route_id, step_key)
-    return ClickResult(True, thanks, label)
+    return ClickResult(True, thanks, label, button.get("outcome"))
 
 
 def on_unsubscribe(email: str) -> None:

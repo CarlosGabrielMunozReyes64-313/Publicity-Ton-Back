@@ -249,6 +249,20 @@ class Settings:
     # Antes de escribir a un contacto nuevo, comprueba que su dominio recibe correo (registro MX).
     mail_verify_mx: bool = field(default_factory=lambda: _env_bool("MAIL_VERIFY_MX", True))
 
+    # Chats (app/chat): enlaces de WhatsApp y Telegram en los correos y recepción de mensajes.
+    # WHATSAPP_NUMBER basta para los enlaces wa.me; el resto conecta la API oficial (Cloud API).
+    whatsapp_number: str = field(default_factory=lambda: "".join(ch for ch in os.getenv("WHATSAPP_NUMBER", "") if ch.isdigit()))
+    whatsapp_token: str = field(default_factory=lambda: os.getenv("WHATSAPP_TOKEN", "").strip())
+    whatsapp_phone_number_id: str = field(default_factory=lambda: os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip())
+    whatsapp_app_secret: str = field(default_factory=lambda: os.getenv("WHATSAPP_APP_SECRET", "").strip())
+    whatsapp_verify_token: str = field(default_factory=lambda: os.getenv("WHATSAPP_VERIFY_TOKEN", "").strip())
+    whatsapp_api_version: str = field(default_factory=lambda: os.getenv("WHATSAPP_API_VERSION", "v23.0").strip() or "v23.0")
+    telegram_bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
+    telegram_bot_username: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@"))
+    telegram_webhook_secret: str = field(default_factory=lambda: os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip())
+    # Horario para los mensajes que inicia la empresa (Ley 2300 de 2023, Colombia)
+    chat_timezone: str = field(default_factory=lambda: os.getenv("CHAT_TIMEZONE", "America/Bogota").strip() or "America/Bogota")
+
     # Webhook
     max_contacts_per_ingest: int = field(default_factory=lambda: _env_int("MAX_CONTACTS_PER_INGEST", 5000))
 

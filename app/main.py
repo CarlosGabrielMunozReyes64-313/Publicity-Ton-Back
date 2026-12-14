@@ -17,6 +17,7 @@ from app.config import auth_secret_from_env, get_webhook_api_keys, settings, web
 from app.core.backfill import start_background_backfill, stop_background_backfill
 from app.mail import engine as mail_engine
 from app.mail.router import public_router as mail_public_router, router as mail_router
+from app.chat.router import public_router as chat_public_router, router as chat_router
 from app.core.logbus import get_logger, install_log_capture, install_shutdown_signal_hook, logbus
 from app.core.orchestrator import orchestrator
 from app.crm import CRM_LEGACY_PREFIXES, CRM_PREFIX
@@ -253,6 +254,10 @@ app.include_router(optout.router)
 # Rutas de envío de correos (panel /api/mail + botones públicos /api/mail/r/{token})
 app.include_router(mail_router)
 app.include_router(mail_public_router)
+
+# Chats de WhatsApp y Telegram (panel /api/chat + webhooks públicos verificados)
+app.include_router(chat_router)
+app.include_router(chat_public_router)
 
 # Módulo CRM integrado (antes microservicio Node/Prisma): /api/crm/* + alias /api/suppressions, /api/admin/users
 include_crm_routers(app)

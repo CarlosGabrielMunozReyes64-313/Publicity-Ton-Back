@@ -193,6 +193,29 @@ API (`X-Admin-Key` o rol admin/operator): `GET|PUT /api/mail/status`, `/api/mail
 `/api/mail/routes` (+ `/{id}/preview`, `/{id}/test`, `/{id}/stats`), `GET /api/mail/events`,
 `GET /api/mail/enrollments` (+ `/export` en CSV, `/{id}/mark`).
 
+### Chats de WhatsApp y Telegram (`app/chat/`)
+
+Nunca se escribe primero a un número recolectado: la persona inicia la conversación desde los
+enlaces del correo y, a partir de ahí, se le contesta.
+
+- **Enlaces con código**: si la ruta tiene «Botones de chat» (por defecto sí) y están configurados
+  `WHATSAPP_NUMBER` o `TELEGRAM_BOT_USERNAME`, cada correo lleva «¿Prefieres escribirnos por chat?»
+  con `wa.me/<número>?text=…(código PZ-…)` y `t.me/<bot>?start=PZ-…`. La página de gracias de un botón
+  «Interesado» también los muestra. El código va firmado (`app/chat/codes.py`).
+- **Recepción**: `POST /api/chat/whatsapp/webhook` (Cloud API, firma `X-Hub-Signature-256` con
+  `WHATSAPP_APP_SECRET`; verificación `GET` con `WHATSAPP_VERIFY_TOKEN`) y
+  `POST /api/chat/telegram/webhook` (cabecera `X-Telegram-Bot-Api-Secret-Token`). Con el código (o, si
+  no lo hay, con el teléfono de los contactos) se vincula a su ruta de correo: la ruta se detiene y
+  queda como interesado (evento `chat`).
+- **Bienvenida automática** al primer mensaje (editable en el panel) que pregunta si quiere más
+  mensajes. «SÍ» → aceptó. «BAJA»/«STOP»/«no me escriban» → no se le escribe más y, si se conoce su
+  correo, entra en la lista de exclusión con su teléfono.
+- **Responder** (`POST /api/chat/contacts/{id}/send`): libre dentro de las 24 h desde su último mensaje.
+  Fuera de ellas exige que haya aceptado, el horario de la Ley 2300 (L-V 7–19, sáb 8–15, sin domingos;
+  los festivos no se calculan) y, en WhatsApp, una plantilla aprobada por Meta.
+- Panel: pestaña **Chats** en Envíos. API: `GET /api/chat/status`, `PUT /api/chat/settings`,
+  `GET /api/chat/contacts` (+ `/{id}/messages`, `/{id}/send`, `/{id}/optout`), `POST /api/chat/telegram/connect`.
+
 Prueba local sin enviar nada de verdad: [Mailpit](https://mailpit.axllent.org/) (`mailpit` y buzón
 SMTP `localhost:1025`, seguridad «ninguna»; los correos se ven en http://localhost:8025).
 

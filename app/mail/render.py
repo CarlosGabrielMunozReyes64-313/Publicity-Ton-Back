@@ -9,6 +9,7 @@ from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
 from urllib.parse import quote
 
+from app.chat import codes
 from app.config import settings
 from app.core.classify import countryName_es, host_of, sectorName_es
 from app.core.tokens import create_unsubscribe_token
@@ -84,6 +85,7 @@ def render_step(
     enrollment_id: int,
     route_id: int,
     physical_address: str,
+    chat_links: bool = False,
 ) -> Rendered:
     values = variables_for(recipient)
     subject = fill(step.get("subject", ""), values).strip() or "(sin asunto)"
@@ -95,10 +97,13 @@ def render_step(
         if b.get("label", "").strip()
     ]
     address = physical_address.strip()
+    chats = codes.chat_links(enrollment_id) if chat_links else []
 
     text_parts = [body.strip()]
     if buttons:
         text_parts.append("\n".join(f"{label}: {url}" for label, url in buttons))
+    if chats:
+        text_parts.append("¿Prefieres escribirnos por chat?\n" + "\n".join(f"{label}: {url}" for label, url in chats))
     footer_text = []
     if address:
         footer_text.append(address)
@@ -112,6 +117,9 @@ def render_step(
         f'text-decoration:none;font-weight:600">{html.escape(label)}</a>'
         for i, (label, url) in enumerate(buttons)
     )
+    chats_html = " · ".join(
+        f'<a href="{html.escape(url)}" style="color:#1d4ed8;font-weight:600">{html.escape(label)}</a>' for label, url in chats
+    )
     footer_html = (
         (f"{html.escape(address)}<br>" if address else "")
         + f'<a href="{html.escape(unsub)}" style="color:#5b6476">Darme de baja de estos correos</a>'
@@ -123,6 +131,7 @@ def render_step(
         'Segoe UI,Roboto,Arial,sans-serif;color:#1d2433">'
         f"{_paragraphs_html(body)}"
         + (f'<div style="margin:18px 0 8px">{buttons_html}</div>' if buttons_html else "")
+        + (f'<p style="margin:6px 0 0;font-size:14px">¿Prefieres escribirnos por chat? {chats_html}</p>' if chats_html else "")
         + f'<hr style="border:0;border-top:1px solid #e3e7ee;margin:24px 0 12px">'
         f'<p style="margin:0;font-size:12px;color:#5b6476">{footer_html}</p>'
         "</div></body></html>"

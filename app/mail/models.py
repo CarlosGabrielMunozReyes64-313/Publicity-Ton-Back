@@ -35,7 +35,8 @@ class EventKind:
     ERROR = "error"  # fallo del buzón (se reintenta)
     REPLIED = "replied"  # contestó escribiendo un correo (lo detecta el lector de la bandeja)
     AUTO_REPLY = "auto_reply"  # respuesta automática (fuera de la oficina…): no detiene la ruta
-    ALL = (SENT, CLICK, NO_ACTION, FINISHED, UNSUBSCRIBED, BOUNCED, ERROR, REPLIED, AUTO_REPLY)
+    CHAT = "chat"  # escribió por WhatsApp o Telegram (desde el enlace del correo o por su teléfono)
+    ALL = (SENT, CLICK, NO_ACTION, FINISHED, UNSUBSCRIBED, BOUNCED, ERROR, REPLIED, AUTO_REPLY, CHAT)
 
 
 class MailSettings(Base):
@@ -108,6 +109,7 @@ class MailRoute(Base):
     end_hour: Mapped[int] = mapped_column(Integer, default=18, nullable=False)
     weekdays_only: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     physical_address: Mapped[str] = mapped_column(String(300), default="", nullable=False)
+    chat_links: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)  # enlaces de WhatsApp/Telegram
     steps: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow, nullable=False)

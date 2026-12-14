@@ -192,6 +192,7 @@ class RouteIn(BaseModel):
     end_hour: int = Field(default=18, ge=0, le=24)
     weekdays_only: bool = True
     physical_address: str = Field(default="", max_length=300)
+    chat_links: bool = True  # enlaces de WhatsApp/Telegram con el código del contacto (si están configurados)
     steps: list[StepIn] = Field(default_factory=list, max_length=20)
 
     @field_validator("sector")
@@ -278,6 +279,7 @@ class PreviewIn(BaseModel):
     step_key: str | None = None
     step: StepIn | None = None  # vista previa de un paso aún sin guardar
     physical_address: str | None = None
+    chat_links: bool | None = None
 
 
 class PreviewOut(BaseModel):
