@@ -238,6 +238,16 @@ class Settings:
     # cuando se enciende desde el panel. Revisa cada MAIL_TICK_SECONDS.
     mail_engine_enabled: bool = field(default_factory=lambda: _env_bool("MAIL_ENGINE_ENABLED", True))
     mail_tick_seconds: int = field(default_factory=lambda: max(5, _env_int("MAIL_TICK_SECONDS", 15)))
+    # Lector de la bandeja (IMAP): cada cuánto revisa los buzones y cuántos días mira hacia atrás
+    # la primera vez (o si el servidor reinicia la numeración de la carpeta).
+    mail_imap_poll_seconds: int = field(default_factory=lambda: max(30, _env_int("MAIL_IMAP_POLL_SECONDS", 120)))
+    mail_imap_lookback_days: int = field(default_factory=lambda: min(max(_env_int("MAIL_IMAP_LOOKBACK_DAYS", 14), 1), 90))
+    # Freno: pausa 24 h el buzón cuyos rebotes de las últimas 24 h superan este porcentaje
+    # (solo cuando ya envió al menos MAIL_BOUNCE_MIN_SAMPLE correos en ese periodo).
+    mail_max_bounce_rate: float = field(default_factory=lambda: min(max(_env_float("MAIL_MAX_BOUNCE_RATE", 0.05), 0.005), 1.0))
+    mail_bounce_min_sample: int = field(default_factory=lambda: max(5, _env_int("MAIL_BOUNCE_MIN_SAMPLE", 20)))
+    # Antes de escribir a un contacto nuevo, comprueba que su dominio recibe correo (registro MX).
+    mail_verify_mx: bool = field(default_factory=lambda: _env_bool("MAIL_VERIFY_MX", True))
 
     # Webhook
     max_contacts_per_ingest: int = field(default_factory=lambda: _env_int("MAX_CONTACTS_PER_INGEST", 5000))

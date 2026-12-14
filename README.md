@@ -167,9 +167,29 @@ lleva a otro paso o termina la ruta, y cada paso puede decir «si no hace clic e
   antivirus que solo abren enlaces no cuentan como clic).
 - **Rebotes**: un rechazo 5xx del servidor marca el contacto como rebotado. Tres fallos seguidos de un
   buzón lo ponen en pausa 30 min.
+- **Lector de la bandeja** (`app/mail/inbox.py` + `app/mail/replies.py`): cada `MAIL_IMAP_POLL_SECONDS`
+  lee por IMAP la bandeja de los buzones con «Leer respuestas» activo (mismo usuario y contraseña del
+  SMTP; abre la carpeta en solo lectura y no marca nada como leído), aunque el envío esté apagado:
+  - **Respuesta de una persona** → la ruta se detiene (no recibe el reenvío) y queda marcada como
+    interesado, no interesado u otra respuesta. Se empareja por `In-Reply-To`/`References` (aunque
+    conteste otra persona de la empresa) o por el remitente. Solo se clasifica lo que la persona
+    escribió: se quita el correo original citado.
+  - **Pide que no le escriban** («denme de baja», «no me escriban más», «unsubscribe»…) → además se
+    registra en la lista de exclusión.
+  - **Respuesta automática** (fuera de la oficina, boletines) → se anota y la ruta sigue.
+  - **Rebote** que llega como aviso a la bandeja (lo normal con Google Workspace) → rebotado.
+  - Para que vea las respuestas, deja **«Responder a» vacío** (o igual al remitente): si las respuestas
+    van a otro buzón, el panel avisa. Microsoft 365 no permite IMAP con contraseña; con Google
+    Workspace usa la misma contraseña de aplicación del SMTP.
+- **Freno por rebotes**: si un buzón supera `MAIL_MAX_BOUNCE_RATE` (5 %) de rebotes en 24 h, con al menos
+  `MAIL_BOUNCE_MIN_SAMPLE` envíos, se pausa 24 h. Guardar el buzón en el panel lo reanuda.
+- **Validación MX**: antes del primer correo se comprueba que el dominio recibe correo (`MAIL_VERIFY_MX`).
+  Si no existe o no tiene servidor de correo, el contacto queda como rebotado sin enviarle nada (no cuenta
+  para el freno). Si el DNS no responde, se envía igual.
 - **Varios contenedores**: un cerrojo de Postgres (`pg_try_advisory_lock`) evita envíos dobles durante un despliegue.
 
-API (`X-Admin-Key` o rol admin/operator): `GET|PUT /api/mail/status`, `/api/mail/senders` (+ `/{id}/test`),
+API (`X-Admin-Key` o rol admin/operator): `GET|PUT /api/mail/status`, `/api/mail/senders` (+ `/{id}/test`,
+`/{id}/imap-test`), `POST /api/mail/inbox/poll`,
 `/api/mail/routes` (+ `/{id}/preview`, `/{id}/test`, `/{id}/stats`), `GET /api/mail/events`,
 `GET /api/mail/enrollments` (+ `/export` en CSV, `/{id}/mark`).
 

@@ -44,6 +44,11 @@ class SenderIn(BaseModel):
     daily_limit: int = Field(default=50, ge=0, le=5000)
     interval_seconds: int = Field(default=90, ge=5, le=86400)
     enabled: bool = True
+    # Lector de la bandeja (IMAP, mismo usuario y contraseña del SMTP)
+    imap_enabled: bool = True
+    imap_host: str | None = Field(default=None, max_length=255)  # vacío = se deduce del SMTP
+    imap_port: int = Field(default=993, ge=1, le=65535)
+    imap_folder: str = Field(default="INBOX", max_length=120)
 
     @field_validator("from_email")
     @classmethod
@@ -61,6 +66,24 @@ class SenderIn(BaseModel):
         value = value.strip()
         if not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", value):
             raise ValueError("Servidor SMTP no válido")
+        return value
+
+    @field_validator("imap_host")
+    @classmethod
+    def _imap_host(cls, value: str | None) -> str | None:
+        value = (value or "").strip()
+        if not value:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", value):
+            raise ValueError("Servidor IMAP no válido")
+        return value
+
+    @field_validator("imap_folder")
+    @classmethod
+    def _imap_folder(cls, value: str) -> str:
+        value = (value or "").strip() or "INBOX"
+        if any(ch in value for ch in "\r\n\x00"):
+            raise ValueError("Carpeta no válida")
         return value
 
 
@@ -86,6 +109,13 @@ class SenderOut(BaseModel):
     last_error: str | None
     sent_24h: int = 0
     created_at: datetime
+    imap_enabled: bool = False
+    imap_host: str | None = None
+    imap_host_effective: str = ""  # el que se usa de verdad (escrito o deducido del SMTP)
+    imap_port: int = 993
+    imap_folder: str = "INBOX"
+    imap_checked_at: datetime | None = None
+    imap_error: str | None = None
 
 
 class SenderTestIn(BaseModel):

@@ -10,6 +10,10 @@ Cada «tick» (MAIL_TICK_SECONDS, 15 s por defecto):
 
 Antes de cada envío se consulta la lista de exclusión. Nada sale si el interruptor general está
 apagado, si falta PUBLIC_BASE_URL o si el enlace público de baja no está activo.
+
+Protecciones: antes del primer correo se comprueba que el dominio recibe correo (MX); un buzón con
+demasiados rebotes en 24 h se pausa (`check_bounce_rate`); y cada MAIL_IMAP_POLL_SECONDS el lector de
+la bandeja (`app/mail/inbox.py`) detiene la ruta de quien contestó y registra rebotes y bajas.
 """
 
 from __future__ import annotations
@@ -164,6 +168,15 @@ def engine_problems(db: Session) -> list[dict]:
             add("sender_password", "error", f"El buzón «{sender.name}» no tiene contraseña guardada (o hay que escribirla de nuevo).")
         if sender.paused_until and _aware(sender.paused_until) > utcnow():
             add("sender_paused", "warn", f"El buzón «{sender.name}» está en pausa por fallos: {sender.last_error or 'sin detalle'}")
+    readers = [s for s in senders if s.imap_enabled]
+    if senders and not readers:
+        add("no_inbox", "warn", "Ningún buzón lee sus respuestas: si alguien contesta por correo, la ruta le seguirá escribiendo. Activa «Leer respuestas» en los buzones.")
+    for sender in readers:
+        if sender.imap_error:
+            add("inbox_error", "warn", f"No se pudo leer la bandeja de «{sender.name}»: {sender.imap_error}")
+        reply_to = normalize_email(sender.reply_to or "")
+        if reply_to and reply_to != normalize_email(sender.from_email or ""):
+            add("reply_to_elsewhere", "warn", f"Las respuestas a «{sender.name}» llegan a {reply_to}, que el sistema no lee: deja «Responder a» vacío para detectarlas.")
     routes = db.scalars(select(MailRoute).where(MailRoute.enabled.is_(True))).all()
     if not routes:
         add("no_route", "error", "No hay ninguna ruta activa.")
@@ -181,7 +194,7 @@ def blocking(problems: list[dict]) -> bool:
 
 def _event(db: Session, kind: str, enrollment: MailEnrollment | None = None, *, route_id: int | None = None,
            sender_id: int | None = None, step_key: str | None = None, email: str | None = None,
-           detail: str | None = None, now: datetime | None = None) -> None:
+           detail: str | None = None, now: datetime | None = None, message_id: str | None = None) -> None:
     db.add(
         MailEvent(
             enrollment_id=enrollment.id if enrollment else None,
@@ -192,6 +205,7 @@ def _event(db: Session, kind: str, enrollment: MailEnrollment | None = None, *, 
             kind=kind,
             detail=(detail or None) and detail[:2000],
             created_at=now or utcnow(),
+            message_id=(message_id or None) and message_id[:255],
         )
     )
 
@@ -219,6 +233,96 @@ def sender_ready(db: Session, sender: MailSender, now: datetime) -> bool:
     if last and (now - last).total_seconds() < max(1, int(sender.interval_seconds)):
         return False
     return sent_last_24h(db, sender.id, now) < max(0, int(sender.daily_limit))
+
+
+def bounced_last_24h(db: Session, sender_id: int, now: datetime) -> int:
+    return int(
+        db.scalar(
+            select(func.count(MailEvent.id)).where(
+                MailEvent.sender_id == sender_id,
+                MailEvent.kind == EventKind.BOUNCED,
+                MailEvent.created_at > now - timedelta(hours=24),
+            )
+        )
+        or 0
+    )
+
+
+def check_bounce_rate(db: Session, sender: MailSender, now: datetime) -> bool:
+    """Freno: si el buzón rebota demasiado (lista sucia), se pausa 24 h antes de que los
+    proveedores bloqueen el dominio. Devuelve True si lo pausó (el llamador hace commit)."""
+    paused = _aware(sender.paused_until)
+    if paused and paused > now:
+        return False
+    sent = sent_last_24h(db, sender.id, now)
+    if sent < settings.mail_bounce_min_sample:
+        return False
+    bounced = bounced_last_24h(db, sender.id, now)
+    rate = bounced / sent
+    if rate <= settings.mail_max_bounce_rate:
+        return False
+    sender.paused_until = now + timedelta(hours=24)
+    sender.last_error = (
+        f"Pausado 24 h por rebotes: {rate:.0%} en las últimas 24 h ({bounced} de {sent}). "
+        f"El tope es {settings.mail_max_bounce_rate:.0%}. Revisa la calidad de los contactos antes de reanudar."
+    )[:500]
+    log.error("Buzón «%s» pausado 24 h: %d rebotes de %d envíos (%.1f %%)", sender.name, bounced, sent, rate * 100)
+    return True
+
+
+# --------------------------------------------------------------------------- #
+# ¿El dominio recibe correo? (registro MX)
+# --------------------------------------------------------------------------- #
+_MX_CACHE: dict[str, tuple[float, bool]] = {}
+_MX_TTL_SECONDS = 24 * 3600
+_MX_CACHE_MAX = 50_000
+
+
+def _mx_lookup(domain: str) -> bool | None:
+    """True = recibe correo · False = no (no existe, sin MX ni A, o «MX nulo») · None = no se supo."""
+    try:
+        import dns.exception
+        import dns.resolver
+    except ImportError:  # sin dnspython no se valida (no se bloquea a nadie)
+        return None
+    resolver = dns.resolver.Resolver()
+    resolver.lifetime = 4.0
+    try:
+        answers = resolver.resolve(domain, "MX")
+        return any(str(r.exchange).rstrip(".") for r in answers)  # «MX 0 .» = no recibe (RFC 7505)
+    except dns.resolver.NXDOMAIN:
+        return False
+    except dns.resolver.NoAnswer:
+        for kind in ("A", "AAAA"):  # sin MX vale la dirección del propio dominio (RFC 5321)
+            try:
+                resolver.resolve(domain, kind)
+                return True
+            except dns.resolver.NoAnswer:
+                continue
+            except dns.resolver.NXDOMAIN:
+                return False
+            except dns.exception.DNSException:
+                return None
+        return False
+    except dns.exception.DNSException:
+        return None
+
+
+def domain_accepts_mail(domain: str) -> bool:
+    """Si no se puede saber (DNS caído, sin dnspython), deja pasar: el rebote lo atrapará."""
+    if not settings.mail_verify_mx or not domain:
+        return True
+    domain = domain.lower().strip(".")
+    hit = _MX_CACHE.get(domain)
+    if hit and time.monotonic() - hit[0] < _MX_TTL_SECONDS:
+        return hit[1]
+    result = _mx_lookup(domain)
+    if result is None:
+        return True
+    if len(_MX_CACHE) >= _MX_CACHE_MAX:
+        _MX_CACHE.clear()
+    _MX_CACHE[domain] = (time.monotonic(), result)
+    return result
 
 
 def smtp_config(sender: MailSender) -> smtp.SmtpConfig:
@@ -338,14 +442,16 @@ def _enroll_new(db: Session, route: MailRoute, sender: MailSender, now: datetime
                 continue
             seen.add(email)
             excluded = is_email_excluded(email, odb)
+            domain = email.rsplit("@", 1)[-1]
+            no_mail = not excluded and not domain_accepts_mail(domain)
             enrollment = MailEnrollment(
                 route_id=route.id,
                 email=email,
                 contact_id=row.id,
-                sender_id=sender.id,
+                sender_id=None if no_mail else sender.id,  # no cuenta para el freno de rebotes del buzón
                 step_key=step.get("key"),
-                status=SKIPPED if excluded else EnrollmentStatus.ACTIVE,
-                next_action_at=None if excluded else now,
+                status=SKIPPED if excluded else (EnrollmentStatus.BOUNCED if no_mail else EnrollmentStatus.ACTIVE),
+                next_action_at=None if (excluded or no_mail) else now,
                 created_at=now,
                 updated_at=now,
             )
@@ -357,6 +463,10 @@ def _enroll_new(db: Session, route: MailRoute, sender: MailSender, now: datetime
                 continue
             if excluded:
                 _event(db, EventKind.UNSUBSCRIBED, enrollment, detail="Ya estaba en la lista de exclusión: no se le escribe", now=now)
+                db.commit()
+                continue
+            if no_mail:
+                _event(db, EventKind.BOUNCED, enrollment, detail=f"El dominio {domain} no recibe correo (sin registro MX): no se le escribe", now=now)
                 db.commit()
                 continue
             recipient = render.Recipient(
@@ -487,6 +597,8 @@ def deliver(db: Session, sender: MailSender, job: Job, now: datetime) -> str:
         enrollment.updated_at = now
         _event(db, EventKind.BOUNCED, enrollment, sender_id=sender.id, detail=str(exc), now=now)
         sender.last_sent_at = now
+        db.flush()
+        check_bounce_rate(db, sender, now)
         db.commit()
         log.warning("Rebote de %s (ruta «%s»): %s", enrollment.email, route.name, exc)
         return "bounced"
@@ -508,7 +620,8 @@ def deliver(db: Session, sender: MailSender, job: Job, now: datetime) -> str:
     sender.consecutive_failures = 0
     sender.paused_until = None
     sender.last_error = None
-    _event(db, EventKind.SENT, enrollment, sender_id=sender.id, step_key=step.get("key"), detail=rendered.subject, now=now)
+    _event(db, EventKind.SENT, enrollment, sender_id=sender.id, step_key=step.get("key"), detail=rendered.subject, now=now,
+           message_id=str(message["Message-ID"] or "") or None)
     after_sent(db, enrollment, step, now)
     db.commit()
     log.info("Enviado «%s» a %s (ruta «%s», paso %s, buzón «%s»)", rendered.subject, enrollment.email, route.name, step.get("key"), sender.name)
@@ -679,12 +792,18 @@ _task: asyncio.Task | None = None
 
 
 async def _loop(interval: float) -> None:
+    from app.mail import inbox  # aquí para evitar la importación circular
+
     state.running = True
     log.info("Motor de envíos iniciado (revisa cada %.0f s; el interruptor del panel decide si envía)", interval)
+    last_poll = 0.0
     try:
         while True:
             started = time.monotonic()
             await asyncio.to_thread(run_once)
+            if time.monotonic() - last_poll >= settings.mail_imap_poll_seconds:
+                last_poll = time.monotonic()
+                await asyncio.to_thread(inbox.poll_all)  # respuestas, bajas y rebotes (aunque el envío esté apagado)
             await asyncio.sleep(max(1.0, interval - (time.monotonic() - started)))
     except asyncio.CancelledError:
         pass

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, Index, Integer, String, Text
+from sqlalchemy import JSON, BigInteger, Boolean, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -33,7 +33,9 @@ class EventKind:
     UNSUBSCRIBED = "unsubscribed"
     BOUNCED = "bounced"
     ERROR = "error"  # fallo del buzón (se reintenta)
-    ALL = (SENT, CLICK, NO_ACTION, FINISHED, UNSUBSCRIBED, BOUNCED, ERROR)
+    REPLIED = "replied"  # contestó escribiendo un correo (lo detecta el lector de la bandeja)
+    AUTO_REPLY = "auto_reply"  # respuesta automática (fuera de la oficina…): no detiene la ruta
+    ALL = (SENT, CLICK, NO_ACTION, FINISHED, UNSUBSCRIBED, BOUNCED, ERROR, REPLIED, AUTO_REPLY)
 
 
 class MailSettings(Base):
@@ -69,6 +71,15 @@ class MailSender(Base):
     paused_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
+    # Lector de la bandeja (IMAP): usa el mismo usuario y contraseña del SMTP
+    imap_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    imap_host: Mapped[str | None] = mapped_column(String(255), nullable=True)  # vacío = se deduce del SMTP
+    imap_port: Mapped[int] = mapped_column(Integer, default=993, nullable=False)
+    imap_folder: Mapped[str] = mapped_column(String(120), default="INBOX", nullable=False)
+    imap_last_uid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)  # último mensaje leído
+    imap_uidvalidity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    imap_checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    imap_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
 
 class MailRoute(Base):
@@ -137,3 +148,6 @@ class MailEvent(Base):
     kind: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
     detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False, index=True)
+    # Message-ID del correo enviado (sent) o recibido (replied, auto_reply, bounced desde la bandeja):
+    # empareja las respuestas por In-Reply-To/References y evita procesar dos veces el mismo correo.
+    message_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)

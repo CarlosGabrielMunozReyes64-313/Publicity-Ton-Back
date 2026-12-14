@@ -18,7 +18,7 @@ from app.core.classify import SECTOR_LABELS
 from app.core.errors import api_error
 from app.core.logbus import get_logger
 from app.database import get_db
-from app.mail import engine, render
+from app.mail import engine, inbox, render
 from app.mail.links import read_button_token
 from app.mail.models import EnrollmentStatus, EventKind, MailEnrollment, MailEvent, MailRoute, MailSender
 from app.mail.schemas import (
@@ -96,6 +96,13 @@ def mail_status(db: Session = Depends(get_db)) -> dict:
         "outcomes": list(OUTCOMES),
         "levels": list(engine.SELECTABLE_LEVELS),
         "public_base_url": settings.public_base_url,
+        "inbox": {
+            "poll_seconds": settings.mail_imap_poll_seconds,
+            "readers": sum(1 for s in senders if s.imap_enabled),
+            "last_poll_at": inbox.state.last_poll_at,
+            "last_error": inbox.state.last_error,
+            "last_summary": inbox.state.last_summary,
+        },
     }
 
 
@@ -115,6 +122,7 @@ def _sender_out(db: Session, sender: MailSender) -> SenderOut:
     out = SenderOut.model_validate(sender)
     out.has_password = unseal(sender.smtp_password) is not None
     out.sent_24h = engine.sent_last_24h(db, sender.id, engine.utcnow())
+    out.imap_host_effective = inbox.imap_host_for(sender)
     return out
 
 
@@ -125,7 +133,12 @@ def _get_sender(db: Session, sender_id: int) -> MailSender:
     return sender
 
 
+def _inbox_identity(sender: MailSender) -> tuple:
+    return (inbox.imap_host_for(sender), sender.imap_port, sender.imap_folder, sender.smtp_username, sender.from_email)
+
+
 def _apply_sender(sender: MailSender, payload: SenderIn) -> None:
+    before = _inbox_identity(sender) if sender.id else None
     data = payload.model_dump(exclude={"smtp_password", "clear_password"})
     for key, value in data.items():
         setattr(sender, key, value)
@@ -135,6 +148,10 @@ def _apply_sender(sender: MailSender, payload: SenderIn) -> None:
         sender.smtp_password = seal(payload.smtp_password)
     sender.consecutive_failures = 0
     sender.paused_until = None
+    sender.imap_error = None
+    if before is not None and before != _inbox_identity(sender):
+        sender.imap_last_uid = None  # otra bandeja: se vuelve a leer desde MAIL_IMAP_LOOKBACK_DAYS
+        sender.imap_uidvalidity = None
 
 
 @router.get("/senders", response_model=list[SenderOut])
@@ -182,6 +199,27 @@ def test_sender(sender_id: int, payload: SenderTestIn, db: Session = Depends(get
         "buttons": [],
     }
     return _send_test(db, sender, step, payload.to, physical_address="(dirección física de la ruta)", route_id=0)
+
+
+@router.post("/senders/{sender_id}/imap-test")
+def test_sender_inbox(sender_id: int, db: Session = Depends(get_db)) -> dict:
+    """Comprueba que el buzón deja leer su bandeja (no lee ni marca ningún correo)."""
+    sender = _get_sender(db, sender_id)
+    try:
+        result = inbox.check(inbox.imap_config(sender))
+    except inbox.InboxError as exc:
+        sender.imap_error = str(exc)[:500]
+        db.commit()
+        raise api_error(status.HTTP_502_BAD_GATEWAY, "IMAP_ERROR", str(exc)) from exc
+    sender.imap_error = None
+    db.commit()
+    return result
+
+
+@router.post("/inbox/poll")
+def poll_inboxes() -> dict:
+    """Revisa ya las bandejas (sin esperar los MAIL_IMAP_POLL_SECONDS)."""
+    return inbox.poll_all()
 
 
 # --------------------------------------------------------------------------- #
