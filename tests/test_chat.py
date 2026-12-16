@@ -21,8 +21,8 @@ from app.mail.models import MailEvent
 from tests.test_mail import MONDAY_10_BOGOTA, _contacts, _enable, _enrollment, _route, _sender, outbox  # noqa: F401
 
 SECRET = "app-secret-de-prueba"
-TUESDAY_10_BOGOTA = datetime(2026, 12, 15, 15, 0, tzinfo=timezone.utc)
-SUNDAY_10_BOGOTA = datetime(2026, 12, 20, 15, 0, tzinfo=timezone.utc)
+TUESDAY_10_BOGOTA = datetime(2030, 1, 8, 15, 0, tzinfo=timezone.utc)
+SUNDAY_10_BOGOTA = datetime(2030, 1, 13, 15, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture()
@@ -221,3 +221,63 @@ def test_status_and_settings(client, chat_config):
 def test_whatsapp_webhook_requires_app_secret(client):
     response = client.post("/api/chat/whatsapp/webhook", json={})
     assert response.status_code == 503
+
+
+# --------------------------------------------------------------------------- #
+# Botón con enlace (página o calendario propio) y marca de la campaña
+# --------------------------------------------------------------------------- #
+def _link_route(client) -> None:
+    from tests.test_mail import ROUTE
+
+    steps = [dict(step) for step in ROUTE["steps"]]
+    steps[0] = {**steps[0], "buttons": [
+        {"key": "cita", "label": "Agendar una cita", "outcome": "interested", "next": None,
+         "url": "https://cal.com/cns/demo?tipo=ferreteria"},
+        {"key": "no", "label": "No me interesa", "outcome": "not_interested", "next": None},
+    ]}
+    _route(client, steps=steps)
+
+
+def test_link_button_registers_click_and_redirects(client, outbox):
+    from tests.test_mail import _button_url
+
+    _contacts([{"email": "info@ferre.co", "source_url": "https://ferre.co", "country": "CO", "sector": "ferreterias", "prospect_level": "A"}])
+    _sender(client)
+    _link_route(client)
+    _enable(client)
+    engine.run_once(MONDAY_10_BOGOTA)
+    path = _button_url(outbox[0], "Agendar una cita")
+
+    page = client.get(path)
+    assert page.status_code == 200 and "cal.com" in page.text
+    assert "form-action 'self' https://cal.com" in page.headers["content-security-policy"]
+    assert _enrollment("info@ferre.co").outcome is None  # abrir el enlace no cuenta
+
+    done = client.post(path, follow_redirects=False)
+    assert done.status_code == 303
+    location = done.headers["location"]
+    enrollment = _enrollment("info@ferre.co")
+    assert location.startswith("https://cal.com/cns/demo?tipo=ferreteria&ref=")
+    assert codes.make_ref(enrollment.id) in location and "utm_source=email" in location and f"utm_campaign=ruta-{enrollment.route_id}" in location
+    assert (enrollment.status, enrollment.outcome) == ("finished", "interested")
+
+
+def test_link_button_rejects_bad_url(client):
+    from tests.test_mail import ROUTE
+
+    steps = [dict(step) for step in ROUTE["steps"]]
+    steps[0] = {**steps[0], "buttons": [{"key": "x", "label": "Ver", "outcome": "other", "next": None, "url": "javascript:alert(1)"}]}
+    response = client.post("/api/mail/routes", json={**ROUTE, "steps": steps})
+    assert response.status_code == 422
+
+
+def test_brand_in_whatsapp_text_and_welcome(client, chat_config):
+    assert "Hola%20CNS" in codes.whatsapp_link("PZ-1-ABCD")
+    with SessionLocal() as db:
+        from app.chat.models import LEGACY_WELCOMES, ChatSettings
+
+        db.add(ChatSettings(id=1, auto_reply=True, welcome_text=LEGACY_WELCOMES[0]))
+        db.commit()
+        row = service.get_settings_row(db)
+        assert "escribir a CNS" in row.welcome_text and "Parze" not in row.welcome_text
+    assert client.get("/api/mail/status").json()["brand"] == "CNS"

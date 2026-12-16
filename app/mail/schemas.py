@@ -136,6 +136,18 @@ class ButtonIn(BaseModel):
     outcome: Outcome = "other"
     next: str | None = None  # clave del paso siguiente; None = termina la ruta
     thanks: str = Field(default="", max_length=600)
+    # Enlace opcional (página o calendario propio): tras confirmar, lleva allí con ?ref=<código>&utm_*
+    url: str | None = Field(default=None, max_length=500)
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, value: str | None) -> str | None:
+        value = (value or "").strip()
+        if not value:
+            return None
+        if not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:\d+)?(/[^\s\"<>]*)?", value):
+            raise ValueError("El enlace debe empezar por https:// y no llevar espacios")
+        return value
 
     @field_validator("key")
     @classmethod

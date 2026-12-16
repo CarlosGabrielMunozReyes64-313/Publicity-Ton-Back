@@ -19,8 +19,9 @@ from app.mail.models import MailEnrollment, MailEvent, MailSender
 from app.mail.sealing import seal, unseal
 from app.models import Contact
 
-MONDAY_10_BOGOTA = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
-SATURDAY_10_BOGOTA = datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc)
+# Fechas en el futuro: los clics por la API usan la hora real, que debe quedar antes que estas
+MONDAY_10_BOGOTA = datetime(2030, 1, 7, 15, 0, tzinfo=timezone.utc)
+SATURDAY_10_BOGOTA = datetime(2030, 1, 12, 15, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture()

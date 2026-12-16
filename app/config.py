@@ -249,6 +249,8 @@ class Settings:
     # Antes de escribir a un contacto nuevo, comprueba que su dominio recibe correo (registro MX).
     mail_verify_mx: bool = field(default_factory=lambda: _env_bool("MAIL_VERIFY_MX", True))
 
+    # Nombre con el que se presenta la campaña en los chats (mensaje de WhatsApp, bienvenida, respuestas)
+    brand_name: str = field(default_factory=lambda: os.getenv("BRAND_NAME", "CNS").strip() or "CNS")
     # Chats (app/chat): enlaces de WhatsApp y Telegram en los correos y recepción de mensajes.
     # WHATSAPP_NUMBER basta para los enlaces wa.me; el resto conecta la API oficial (Cloud API).
     whatsapp_number: str = field(default_factory=lambda: "".join(ch for ch in os.getenv("WHATSAPP_NUMBER", "") if ch.isdigit()))

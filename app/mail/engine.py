@@ -638,6 +638,8 @@ class ClickResult:
     thanks: str
     label: str
     outcome: str | None = None
+    url: str | None = None  # el botón lleva a una página o calendario
+    route_id: int | None = None
 
 
 def find_button(route: MailRoute | None, step_key: str, button_key: str) -> tuple[dict | None, dict | None]:
@@ -670,7 +672,7 @@ def register_click(db: Session, enrollment_id: int, step_key: str, button_key: s
         ).limit(1)
     )
     if already:
-        return ClickResult(True, thanks, label, button.get("outcome"))
+        return ClickResult(True, thanks, label, button.get("outcome"), button.get("url") or None, enrollment.route_id)
     outcome = button.get("outcome") or "other"
     _event(db, EventKind.CLICK, enrollment, step_key=step_key, detail=f"{label} ({OUTCOME_ES.get(outcome, outcome)})", now=now)
     enrollment.outcome = outcome
@@ -683,7 +685,7 @@ def register_click(db: Session, enrollment_id: int, step_key: str, button_key: s
         _go_to(db, enrollment, route, button.get("next"), now, f"Respondió «{label}»: la ruta termina")
     db.commit()
     log.info("Clic de %s en «%s» (ruta %s, paso %s)", enrollment.email, label, enrollment.route_id, step_key)
-    return ClickResult(True, thanks, label, button.get("outcome"))
+    return ClickResult(True, thanks, label, button.get("outcome"), button.get("url") or None, enrollment.route_id)
 
 
 def on_unsubscribe(email: str) -> None:

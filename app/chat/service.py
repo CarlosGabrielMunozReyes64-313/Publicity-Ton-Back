@@ -26,7 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.chat import channels, codes
-from app.chat.models import ChatChannel, ChatContact, ChatMessage, ChatSettings
+from app.chat.models import LEGACY_WELCOMES, ChatChannel, ChatContact, ChatMessage, ChatSettings, default_welcome
 from app.config import settings
 from app.constants import OptoutSource
 from app.core.logbus import get_logger
@@ -45,7 +45,11 @@ CHANNEL_ES = {ChatChannel.WHATSAPP: "WhatsApp", ChatChannel.TELEGRAM: "Telegram"
 OPT_OUT_WORDS = {"baja", "stop", "/stop", "parar", "alto", "cancelar", "unsubscribe", "darme de baja", "no mas", "no mas mensajes"}
 OPT_IN_WORDS = {"si", "yes", "acepto", "claro", "dale", "ok", "si acepto", "si quiero", "si por favor"}
 OPT_OUT_REPLY = "Listo, no te enviaremos más mensajes por aquí. Si cambias de opinión, escríbenos cuando quieras."
-OPT_IN_REPLY = "¡Perfecto! Te escribiremos por aquí con información de Parze. Si en algún momento no quieres más mensajes, responde BAJA."
+
+
+def opt_in_reply() -> str:
+    return (f"¡Perfecto! Te escribiremos por aquí con información de {settings.brand_name}. "
+            "Si en algún momento no quieres más mensajes, responde BAJA.")
 
 
 def utcnow() -> datetime:
@@ -69,6 +73,9 @@ def get_settings_row(db: Session) -> ChatSettings:
     if row is None:
         row = ChatSettings(id=1)
         db.add(row)
+        db.commit()
+    elif (row.welcome_text or "").strip() in LEGACY_WELCOMES:
+        row.welcome_text = default_welcome()  # texto de fábrica con la marca anterior
         db.commit()
     return row
 
@@ -218,7 +225,7 @@ def handle_inbound(db: Session, *, channel: str, external_id: str, text: str, me
     if plain in OPT_IN_WORDS and previous_inbound is not None and contact.opted_in_at is None:
         contact.opted_in_at = now
         contact.opted_out_at = None
-        replies_out.append(Reply(contact.id, OPT_IN_REPLY))
+        replies_out.append(Reply(contact.id, opt_in_reply()))
     elif is_new or (previous_inbound and now - previous_inbound > timedelta(days=30)):
         config = get_settings_row(db)
         if config.auto_reply and (config.welcome_text or "").strip():

@@ -53,6 +53,7 @@ KNOWN_IMAP_HOSTS = {
     "smtp.zoho.com": "imap.zoho.com",
     "smtppro.zoho.com": "imappro.zoho.com",
     "smtp.mail.yahoo.com": "imap.mail.yahoo.com",
+    "smtp.hostinger.com": "imap.hostinger.com",
 }
 
 

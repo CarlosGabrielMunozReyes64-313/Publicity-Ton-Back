@@ -52,7 +52,7 @@ def find_ref(text: str | None) -> tuple[int, str] | None:
 def whatsapp_link(code: str | None = None) -> str | None:
     if not settings.whatsapp_number:
         return None
-    text = "Hola Parze, quiero saber más" + (f" (código {code})" if code else "")
+    text = f"Hola {settings.brand_name}, quiero saber más" + (f" (código {code})" if code else "")
     return f"https://wa.me/{settings.whatsapp_number}?text={quote(text)}"
 
 

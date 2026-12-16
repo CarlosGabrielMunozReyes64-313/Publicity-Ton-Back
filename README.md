@@ -183,6 +183,11 @@ lleva a otro paso o termina la ruta, y cada paso puede decir «si no hace clic e
     Workspace usa la misma contraseña de aplicación del SMTP.
 - **Freno por rebotes**: si un buzón supera `MAIL_MAX_BOUNCE_RATE` (5 %) de rebotes en 24 h, con al menos
   `MAIL_BOUNCE_MIN_SAMPLE` envíos, se pausa 24 h. Guardar el buzón en el panel lo reanuda.
+- **Botón con enlace**: un botón puede llevar a una página o calendario propio (`url`). Abrir el
+  enlace muestra «Te llevamos a …» (los antivirus no cuentan como clic); al pulsar «Continuar» se
+  registra el clic, se aplica su rama y se redirige con `?ref=<código>&utm_source=email&utm_medium=correo&utm_campaign=ruta-<id>`.
+- **Hostinger**: SMTP `smtp.hostinger.com:465` (SSL) e IMAP `imap.hostinger.com:993` con la misma
+  contraseña del buzón; el plan Business Starter permite 1.000 envíos diarios por buzón.
 - **Validación MX**: antes del primer correo se comprueba que el dominio recibe correo (`MAIL_VERIFY_MX`).
   Si no existe o no tiene servidor de correo, el contacto queda como rebotado sin enviarle nada (no cuenta
   para el freno). Si el DNS no responde, se envía igual.

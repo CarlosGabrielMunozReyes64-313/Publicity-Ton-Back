@@ -7,14 +7,25 @@ from datetime import datetime, timezone
 from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.config import settings
 from app.database import Base
 from app.models import UTCDateTime
 
-DEFAULT_WELCOME = (
+# Bienvenida de la primera versión (con otra marca): se reemplaza sola por la actual
+LEGACY_WELCOMES = (
     "¡Hola! Gracias por escribir a Parze. Ya recibimos tu mensaje y una persona del equipo te responde "
     "por aquí en breve.\n\n¿Quieres que te sigamos escribiendo por aquí con información de Parze? "
-    "Responde SÍ. Si no quieres más mensajes, responde BAJA."
+    "Responde SÍ. Si no quieres más mensajes, responde BAJA.",
 )
+
+
+def default_welcome() -> str:
+    brand = settings.brand_name
+    return (
+        f"¡Hola! Gracias por escribir a {brand}. Ya recibimos tu mensaje y una persona del equipo te responde "
+        f"por aquí en breve.\n\n¿Quieres que te sigamos escribiendo por aquí con información de {brand}? "
+        "Responde SÍ. Si no quieres más mensajes, responde BAJA."
+    )
 
 
 def utcnow() -> datetime:
@@ -34,7 +45,7 @@ class ChatSettings(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     auto_reply: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    welcome_text: Mapped[str] = mapped_column(Text, default=DEFAULT_WELCOME, nullable=False)
+    welcome_text: Mapped[str] = mapped_column(Text, default=default_welcome, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
 
 

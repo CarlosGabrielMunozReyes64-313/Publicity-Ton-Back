@@ -6,10 +6,11 @@ import csv
 import html
 import io
 import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query, Response, status
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
@@ -97,6 +98,7 @@ def mail_status(db: Session = Depends(get_db)) -> dict:
         "outcomes": list(OUTCOMES),
         "levels": list(engine.SELECTABLE_LEVELS),
         "public_base_url": settings.public_base_url,
+        "brand": settings.brand_name,
         "inbox": {
             "poll_seconds": settings.mail_imap_poll_seconds,
             "readers": sum(1 for s in senders if s.imap_enabled),
@@ -531,7 +533,27 @@ def mark_enrollment(enrollment_id: int, payload: MarkIn, db: Session = Depends(g
 # --------------------------------------------------------------------------- #
 # Páginas públicas de los botones
 # --------------------------------------------------------------------------- #
-def _page(title: str, body: str, *, status_code: int = 200) -> HTMLResponse:
+def destination_url(url: str, enrollment_id: int, route_id: int | None) -> str:
+    """El enlace del botón con el código del contacto y las marcas de campaña (sin pisar las que traiga)."""
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    extra = {
+        "ref": codes.make_ref(enrollment_id),
+        "utm_source": "email",
+        "utm_medium": "correo",
+        "utm_campaign": f"ruta-{route_id}" if route_id else "correo",
+    }
+    for key, value in extra.items():
+        query.setdefault(key, value)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _page(title: str, body: str, *, status_code: int = 200, form_target: str | None = None) -> HTMLResponse:
     document = f"""<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>{html.escape(title)}</title>
@@ -548,7 +570,9 @@ small{{color:#5b6476}}
     return HTMLResponse(
         document,
         status_code=status_code,
-        headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"},
+        # El formulario de un botón con enlace redirige a ese sitio: el navegador lo exige en form-action
+        headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
+                 + (f" {_origin(form_target)}" if form_target else "") + "; frame-ancestors 'none'"},
     )
 
 
@@ -575,6 +599,13 @@ def button_page(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
     if button is None:
         return _invalid()
     label = html.escape(button.get("label") or "")
+    if button.get("url"):
+        return _page(
+            label or "Continuar",
+            f'<p>Te llevamos a <strong>{html.escape(urlsplit(button["url"]).netloc)}</strong>.</p>'
+            f'<form method="post"><button type="submit">Continuar</button></form>',
+            form_target=button["url"],
+        )
     return _page(
         "Confirma tu respuesta",
         f"<p>Elegiste: <strong>{label}</strong></p>"
@@ -594,6 +625,8 @@ def button_confirm(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
     result = engine.register_click(db, enrollment_id, step_key, button_key)
     if not result.ok:
         return _invalid()
+    if result.url:
+        return RedirectResponse(destination_url(result.url, enrollment_id, result.route_id), status_code=status.HTTP_303_SEE_OTHER)
     chats = codes.chat_links(enrollment_id) if result.outcome == "interested" else []
     chat_html = (
         "<p>¿Prefieres hablar ya? Escríbenos por "
