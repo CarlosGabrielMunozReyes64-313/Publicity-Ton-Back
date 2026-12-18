@@ -585,7 +585,7 @@ def deliver(db: Session, sender: MailSender, job: Job, now: datetime) -> str:
             return "unsubscribed"
     rendered = render.render_step(
         step, job.recipient, enrollment_id=enrollment.id, route_id=route.id, physical_address=route.physical_address,
-        chat_links=bool(route.chat_links),
+        chat_links=bool(route.chat_links), language=route.language or "es",
     )
     message = render.build_message(
         rendered, to=enrollment.email, from_email=sender.from_email, from_name=sender.from_name, reply_to=sender.reply_to
@@ -665,7 +665,8 @@ def register_click(db: Session, enrollment_id: int, step_key: str, button_key: s
     if button is None:
         return ClickResult(False, "", "")
     label = button.get("label") or ""
-    thanks = (button.get("thanks") or "").strip() or "¡Gracias por tu respuesta!"
+    default_thanks = "Thanks for your answer!" if (route.language or "es") == "en" else "¡Gracias por tu respuesta!"
+    thanks = (button.get("thanks") or "").strip() or default_thanks
     already = db.scalar(
         select(MailEvent.id).where(
             MailEvent.enrollment_id == enrollment.id, MailEvent.kind == EventKind.CLICK, MailEvent.step_key == step_key

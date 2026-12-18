@@ -322,6 +322,7 @@ def preview_draft(payload: PreviewIn, db: Session = Depends(get_db)) -> PreviewO
     rendered = render.render_step(
         payload.step.model_dump(), recipient, enrollment_id=0, route_id=0, physical_address=payload.physical_address or "",
         chat_links=payload.chat_links if payload.chat_links is not None else True,
+        language=payload.language or "es",
     )
     return PreviewOut(subject=rendered.subject, html=rendered.html, text=rendered.text, sample_email=recipient.email)
 
@@ -335,6 +336,7 @@ def preview_route(route_id: int, payload: PreviewIn, db: Session = Depends(get_d
         step, recipient, enrollment_id=0, route_id=route.id,
         physical_address=payload.physical_address if payload.physical_address is not None else route.physical_address,
         chat_links=payload.chat_links if payload.chat_links is not None else bool(route.chat_links),
+        language=payload.language or route.language or "es",
     )
     return PreviewOut(subject=rendered.subject, html=rendered.html, text=rendered.text, sample_email=recipient.email)
 
@@ -348,25 +350,27 @@ def test_route(route_id: int, payload: RouteTestIn, db: Session = Depends(get_db
     if sender is None:
         raise api_error(status.HTTP_400_BAD_REQUEST, "NO_SENDER", "Crea primero un buzón")
     address = payload.physical_address if payload.physical_address is not None else route.physical_address
-    return _send_test(db, sender, step, payload.to, physical_address=address, route_id=route.id, route=route)
+    return _send_test(db, sender, step, payload.to, physical_address=address, route_id=route.id, route=route,
+                      language=payload.language or route.language or "es")
 
 
 def _send_test(db: Session, sender: MailSender, step: dict, to: str, *, physical_address: str, route_id: int,
-               route: MailRoute | None = None) -> dict:
+               route: MailRoute | None = None, language: str = "es") -> dict:
     if not settings.public_base_url:
         raise api_error(status.HTTP_400_BAD_REQUEST, "NO_PUBLIC_URL", "Falta PUBLIC_BASE_URL: los enlaces del correo no funcionarían")
     recipient = _sample_recipient(db, route)
     recipient = render.Recipient(email=to, source_url=recipient.source_url, country=recipient.country, sector=recipient.sector, level=recipient.level)
     rendered = render.render_step(step, recipient, enrollment_id=0, route_id=route_id, physical_address=physical_address or "",
-                                  chat_links=bool(route.chat_links) if route is not None else False)
+                                  chat_links=bool(route.chat_links) if route is not None else False, language=language)
     message = render.build_message(rendered, to=to, from_email=sender.from_email, from_name=sender.from_name, reply_to=sender.reply_to)
-    message.replace_header("Subject", f"[PRUEBA] {rendered.subject}")
+    tag = "[TEST]" if render.lang_of(language) == "en" else "[PRUEBA]"
+    message.replace_header("Subject", f"{tag} {rendered.subject}")
     try:
         engine.transport(engine.smtp_config(sender), message)
     except SendError as exc:
         raise api_error(status.HTTP_502_BAD_GATEWAY, "SMTP_ERROR", f"El servidor de correo respondió: {exc}") from exc
     log.info("Correo de prueba enviado a %s desde el buzón «%s»", to, sender.name)
-    return {"ok": True, "to": to, "subject": f"[PRUEBA] {rendered.subject}"}
+    return {"ok": True, "to": to, "subject": f"{tag} {rendered.subject}"}
 
 
 @router.get("/routes/{route_id}/stats")
@@ -553,9 +557,46 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def _page(title: str, body: str, *, status_code: int = 200, form_target: str | None = None) -> HTMLResponse:
+PAGE_TEXTS: dict[str, dict[str, str]] = {
+    "es": {
+        "invalid_title": "Enlace no válido",
+        "invalid": "Este enlace no es válido o ya no está disponible.",
+        "continue": "Continuar",
+        "taking_you": "Te llevamos a",
+        "confirm_title": "Confirma tu respuesta",
+        "you_chose": "Elegiste:",
+        "confirm": "Confirmar",
+        "once": "Solo tienes que pulsar una vez.",
+        "thanks_title": "¡Gracias!",
+        "chat_now": "¿Prefieres hablar ya? Escríbenos por",
+        "or": "o",
+        "close": "Puedes cerrar esta página.",
+    },
+    "en": {
+        "invalid_title": "Invalid link",
+        "invalid": "This link isn't valid or is no longer available.",
+        "continue": "Continue",
+        "taking_you": "Taking you to",
+        "confirm_title": "Confirm your answer",
+        "you_chose": "You chose:",
+        "confirm": "Confirm",
+        "once": "You only need to click once.",
+        "thanks_title": "Thank you!",
+        "chat_now": "Would you rather talk now? Message us on",
+        "or": "or",
+        "close": "You can close this page.",
+    },
+}
+
+
+def _route_language(route: MailRoute | None) -> str:
+    return render.lang_of(route.language if route is not None else None)
+
+
+def _page(title: str, body: str, *, status_code: int = 200, form_target: str | None = None,
+          language: str = "es") -> HTMLResponse:
     document = f"""<!DOCTYPE html>
-<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="{render.lang_of(language)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>{html.escape(title)}</title>
 <style>
 body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3f5f9;color:#1d2433;
@@ -576,8 +617,22 @@ small{{color:#5b6476}}
     )
 
 
-def _invalid() -> HTMLResponse:
-    return _page("Enlace no válido", "<p>Este enlace no es válido o ya no está disponible.</p>", status_code=404)
+def _invalid(language: str = "es") -> HTMLResponse:
+    t = PAGE_TEXTS[render.lang_of(language)]
+    return _page(t["invalid_title"], f"<p>{t['invalid']}</p>", status_code=404, language=language)
+
+
+def _test_page(registered: bool) -> HTMLResponse:
+    """Los correos de prueba no tienen ruta real: la página sale en los dos idiomas."""
+    if registered:
+        body = "<p>Correo de prueba: no se registró nada.</p><p lang=\"en\"><small>Test email: nothing was recorded.</small></p>"
+    else:
+        body = (
+            "<p>Este botón venía de un <strong>correo de prueba</strong>: no registra nada.</p>"
+            "<p><small>En un correo real, aquí la persona confirma su respuesta y la ruta sigue la rama del botón.</small></p>"
+            "<p lang=\"en\"><small>Test email: this button doesn't record anything.</small></p>"
+        )
+    return _page("Correo de prueba · Test email", body)
 
 
 @public_router.get("/r/{token}", response_class=HTMLResponse, include_in_schema=False)
@@ -588,29 +643,29 @@ def button_page(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
         return _invalid()
     enrollment_id, step_key, button_key = data
     if enrollment_id == 0:
-        return _page(
-            "Correo de prueba",
-            "<p>Este botón venía de un <strong>correo de prueba</strong>: no registra nada.</p>"
-            "<p><small>En un correo real, aquí la persona confirma su respuesta y la ruta sigue la rama del botón.</small></p>",
-        )
+        return _test_page(registered=False)
     enrollment = db.get(MailEnrollment, enrollment_id)
     route = db.get(MailRoute, enrollment.route_id) if enrollment else None
+    language = _route_language(route)
+    t = PAGE_TEXTS[language]
     _step, button = engine.find_button(route, step_key, button_key)
     if button is None:
-        return _invalid()
+        return _invalid(language)
     label = html.escape(button.get("label") or "")
     if button.get("url"):
         return _page(
-            label or "Continuar",
-            f'<p>Te llevamos a <strong>{html.escape(urlsplit(button["url"]).netloc)}</strong>.</p>'
-            f'<form method="post"><button type="submit">Continuar</button></form>',
+            label or t["continue"],
+            f'<p>{t["taking_you"]} <strong>{html.escape(urlsplit(button["url"]).netloc)}</strong>.</p>'
+            f'<form method="post"><button type="submit">{t["continue"]}</button></form>',
             form_target=button["url"],
+            language=language,
         )
     return _page(
-        "Confirma tu respuesta",
-        f"<p>Elegiste: <strong>{label}</strong></p>"
-        f'<form method="post"><button type="submit">Confirmar</button></form>'
-        "<p><small>Solo tienes que pulsar una vez.</small></p>",
+        t["confirm_title"],
+        f"<p>{t['you_chose']} <strong>{label}</strong></p>"
+        f'<form method="post"><button type="submit">{t["confirm"]}</button></form>'
+        f"<p><small>{t['once']}</small></p>",
+        language=language,
     )
 
 
@@ -621,18 +676,21 @@ def button_confirm(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
         return _invalid()
     enrollment_id, step_key, button_key = data
     if enrollment_id == 0:
-        return _page("Correo de prueba", "<p>Correo de prueba: no se registró nada.</p>")
+        return _test_page(registered=True)
     result = engine.register_click(db, enrollment_id, step_key, button_key)
     if not result.ok:
         return _invalid()
     if result.url:
         return RedirectResponse(destination_url(result.url, enrollment_id, result.route_id), status_code=status.HTTP_303_SEE_OTHER)
-    chats = codes.chat_links(enrollment_id) if result.outcome == "interested" else []
+    language = _route_language(db.get(MailRoute, result.route_id) if result.route_id else None)
+    t = PAGE_TEXTS[language]
+    chats = codes.chat_links(enrollment_id, language) if result.outcome == "interested" else []
     chat_html = (
-        "<p>¿Prefieres hablar ya? Escríbenos por "
-        + " o ".join(f'<a href="{html.escape(url)}">{html.escape(label)}</a>' for label, url in chats)
+        f"<p>{t['chat_now']} "
+        + f" {t['or']} ".join(f'<a href="{html.escape(url)}">{html.escape(label)}</a>' for label, url in chats)
         + ".</p>"
         if chats
         else ""
     )
-    return _page("¡Gracias!", f"<p>{html.escape(result.thanks)}</p>{chat_html}<p><small>Puedes cerrar esta página.</small></p>")
+    return _page(t["thanks_title"], f"<p>{html.escape(result.thanks)}</p>{chat_html}<p><small>{t['close']}</small></p>",
+                 language=language)

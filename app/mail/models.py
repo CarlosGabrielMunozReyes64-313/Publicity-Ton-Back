@@ -110,6 +110,7 @@ class MailRoute(Base):
     weekdays_only: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     physical_address: Mapped[str] = mapped_column(String(300), default="", nullable=False)
     chat_links: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)  # enlaces de WhatsApp/Telegram
+    language: Mapped[str] = mapped_column(String(5), default="es", nullable=False)  # pie, páginas y chat: es | en
     steps: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow, nullable=False)

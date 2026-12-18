@@ -435,3 +435,31 @@ def sectorName_es(slug: str | None) -> str:
     if not slug:
         return ""
     return SECTOR_LABELS.get(slug) or slug.replace("_", " ").replace("-", " ").capitalize()
+
+
+# Nombres en inglés para las rutas de correo en inglés ({{pais}} y {{sector}})
+COUNTRY_NAMES_EN: dict[str, str] = {
+    "CO": "Colombia", "MX": "Mexico", "AR": "Argentina", "CL": "Chile", "PE": "Peru", "EC": "Ecuador",
+    "VE": "Venezuela", "UY": "Uruguay", "PY": "Paraguay", "BO": "Bolivia", "CR": "Costa Rica",
+    "PA": "Panama", "GT": "Guatemala", "HN": "Honduras", "SV": "El Salvador", "NI": "Nicaragua",
+    "DO": "Dominican Republic", "PR": "Puerto Rico", "CU": "Cuba", "BR": "Brazil", "ES": "Spain",
+    "US": "United States", "HISP": "Spanish-speaking country",
+}
+SECTOR_LABELS_EN: dict[str, str] = {
+    "supermercados": "Supermarkets", "droguerias": "Pharmacies", "ferreterias": "Hardware stores",
+    "licores": "Liquor stores", "panaderias": "Bakeries", "restaurantes": "Restaurants", "mascotas": "Pet stores",
+    "moda": "Fashion", "belleza": "Beauty", "tecnologia": "Technology", "hogar": "Home goods",
+    "papelerias": "Stationery stores", "distribuidoras": "Distributors", "floristerias": "Florists",
+}
+
+
+def countryName(code: str | None, language: str = "es") -> str:
+    if language == "en" and code in COUNTRY_NAMES_EN:
+        return COUNTRY_NAMES_EN[code]
+    return countryName_es(code)
+
+
+def sectorName(slug: str | None, language: str = "es") -> str:
+    if language == "en" and slug in SECTOR_LABELS_EN:
+        return SECTOR_LABELS_EN[slug]
+    return sectorName_es(slug)

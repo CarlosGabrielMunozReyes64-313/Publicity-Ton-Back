@@ -214,8 +214,13 @@ def test_status_and_settings(client, chat_config):
     status = client.get("/api/chat/status").json()
     assert status["whatsapp"]["api"] and status["whatsapp"]["signature"] and status["telegram"]["links"]
     assert status["whatsapp"]["sample_link"].startswith("https://wa.me/573154797031")
+    assert status["settings"]["welcome_text_en"].startswith("Hi! Thanks for reaching out to")
+    assert "Hi%20" in status["whatsapp"]["sample_link_en"] and "know%20more" in status["whatsapp"]["sample_link_en"]
     saved = client.put("/api/chat/settings", json={"auto_reply": False, "welcome_text": "Hola"}).json()
-    assert saved == {"auto_reply": False, "welcome_text": "Hola"}
+    assert saved["welcome_text"] == "Hola" and saved["auto_reply"] is False
+    assert saved["welcome_text_en"].startswith("Hi!")  # sin welcome_text_en no se toca
+    saved = client.put("/api/chat/settings", json={"auto_reply": True, "welcome_text": "Hola", "welcome_text_en": "Hello"}).json()
+    assert saved["welcome_text_en"] == "Hello"
 
 
 def test_whatsapp_webhook_requires_app_secret(client):

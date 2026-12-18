@@ -26,7 +26,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.chat import channels, codes
-from app.chat.models import LEGACY_WELCOMES, ChatChannel, ChatContact, ChatMessage, ChatSettings, default_welcome
+from app.chat.models import (
+    LEGACY_WELCOMES,
+    ChatChannel,
+    ChatContact,
+    ChatMessage,
+    ChatSettings,
+    default_welcome,
+    default_welcome_en,
+)
 from app.config import settings
 from app.constants import OptoutSource
 from app.core.logbus import get_logger
@@ -35,21 +43,50 @@ from app.core.optout import register_exclusion
 from app.crm.audit import Actor
 from app.database import SessionLocal, optout_session
 from app.mail import engine, replies
-from app.mail.models import EnrollmentStatus, EventKind, MailEnrollment
+from app.mail.models import EnrollmentStatus, EventKind, MailEnrollment, MailRoute
 from app.models import Contact
 
 log = get_logger("chat")
 
 WINDOW = timedelta(hours=24)
 CHANNEL_ES = {ChatChannel.WHATSAPP: "WhatsApp", ChatChannel.TELEGRAM: "Telegram"}
-OPT_OUT_WORDS = {"baja", "stop", "/stop", "parar", "alto", "cancelar", "unsubscribe", "darme de baja", "no mas", "no mas mensajes"}
-OPT_IN_WORDS = {"si", "yes", "acepto", "claro", "dale", "ok", "si acepto", "si quiero", "si por favor"}
-OPT_OUT_REPLY = "Listo, no te enviaremos más mensajes por aquí. Si cambias de opinión, escríbenos cuando quieras."
+OPT_OUT_WORDS = {
+    "baja", "stop", "/stop", "parar", "alto", "cancelar", "unsubscribe", "darme de baja", "no mas", "no mas mensajes",
+    "stop messages", "remove me", "opt out", "optout",
+}
+OPT_IN_WORDS = {
+    "si", "yes", "acepto", "claro", "dale", "ok", "si acepto", "si quiero", "si por favor",
+    "yes please", "sure", "yep", "okay", "i agree",
+}
+OPT_OUT_REPLIES = {
+    "es": "Listo, no te enviaremos más mensajes por aquí. Si cambias de opinión, escríbenos cuando quieras.",
+    "en": "Done, we won't message you here anymore. If you change your mind, write to us anytime.",
+}
+OPT_OUT_REPLY = OPT_OUT_REPLIES["es"]
+# Frases típicas de quien escribe en inglés (el mensaje ya escrito del enlace de WhatsApp en inglés incluido)
+_ENGLISH_HINTS = re.compile(r"\b(hi|hello|hey|i'?d like|know more|good (morning|afternoon)|thanks|thank you|please)\b")
 
 
-def opt_in_reply() -> str:
+def opt_in_reply(language: str = "es") -> str:
+    if language == "en":
+        return (f"Great! We'll message you here with {settings.brand_name} updates. "
+                "If at any point you'd rather not receive messages, reply STOP.")
     return (f"¡Perfecto! Te escribiremos por aquí con información de {settings.brand_name}. "
             "Si en algún momento no quieres más mensajes, responde BAJA.")
+
+
+def contact_language(contact: ChatContact) -> str:
+    return "en" if contact.language == "en" else "es"
+
+
+def _guess_language(text: str, hint: str | None) -> str:
+    """Telegram dice el idioma de la app; en WhatsApp se mira el texto. Ante la duda, español."""
+    if hint:
+        return "en" if hint.lower().startswith("en") else "es"
+    lowered = (text or "").lower()
+    if re.search(r"[áéíóúñ¿¡]", lowered) or re.search(r"\b(hola|quiero|gracias|buen[oa]s|informaci[oó]n)\b", lowered):
+        return "es"
+    return "en" if _ENGLISH_HINTS.search(lowered) else "es"
 
 
 def utcnow() -> datetime:
@@ -74,10 +111,23 @@ def get_settings_row(db: Session) -> ChatSettings:
         row = ChatSettings(id=1)
         db.add(row)
         db.commit()
-    elif (row.welcome_text or "").strip() in LEGACY_WELCOMES:
-        row.welcome_text = default_welcome()  # texto de fábrica con la marca anterior
-        db.commit()
+    else:
+        changed = False
+        if (row.welcome_text or "").strip() in LEGACY_WELCOMES:
+            row.welcome_text = default_welcome()  # texto de fábrica con la marca anterior
+            changed = True
+        if row.welcome_text_en is None:
+            row.welcome_text_en = default_welcome_en()  # fila creada antes de que existieran las rutas en inglés
+            changed = True
+        if changed:
+            db.commit()
     return row
+
+
+def welcome_for(config: ChatSettings, language: str) -> str:
+    if language == "en":
+        return (config.welcome_text_en or "").strip()
+    return (config.welcome_text or "").strip()
 
 
 # --------------------------------------------------------------------------- #
@@ -125,6 +175,9 @@ def _find_enrollment_by_phone(db: Session, phone: str | None) -> MailEnrollment 
 
 
 def _link(db: Session, contact: ChatContact, enrollment: MailEnrollment, how: str, code: str | None, now: datetime) -> None:
+    route = db.get(MailRoute, enrollment.route_id)
+    if route is not None and route.language in ("es", "en"):
+        contact.language = route.language  # contesta en el idioma del correo que recibió
     contact.enrollment_id = enrollment.id
     contact.email = enrollment.email
     contact.ref_code = code
@@ -157,7 +210,7 @@ def _register_optout(contact: ChatContact) -> None:
 
 def handle_inbound(db: Session, *, channel: str, external_id: str, text: str, message_id: str | None,
                    name: str | None = None, phone: str | None = None, username: str | None = None,
-                   now: datetime | None = None) -> list[Reply]:
+                   language_hint: str | None = None, now: datetime | None = None) -> list[Reply]:
     """Guarda el mensaje, vincula, aplica baja/aceptación y devuelve las respuestas automáticas."""
     now = now or utcnow()
     external_key = f"{channel}:{message_id}" if message_id else None
@@ -193,6 +246,9 @@ def handle_inbound(db: Session, *, channel: str, external_id: str, text: str, me
             enrollment = _find_enrollment_by_phone(db, contact.phone)
             if enrollment is not None:
                 _link(db, contact, enrollment, "phone", None, now)
+    if contact.language is None:
+        contact.language = _guess_language(text, language_hint)
+    language = contact_language(contact)
 
     replies_out: list[Reply] = []
     plain = _plain(text)
@@ -210,7 +266,7 @@ def handle_inbound(db: Session, *, channel: str, external_id: str, text: str, me
                     enrollment.next_action_at = None
                     engine._event(db, EventKind.UNSUBSCRIBED, enrollment,
                                   detail=f"Pidió la baja por {CHANNEL_ES.get(channel, channel)}", now=now)
-            replies_out.append(Reply(contact.id, OPT_OUT_REPLY))
+            replies_out.append(Reply(contact.id, OPT_OUT_REPLIES[language]))
         db.commit()
         try:
             _register_optout(contact)
@@ -225,11 +281,12 @@ def handle_inbound(db: Session, *, channel: str, external_id: str, text: str, me
     if plain in OPT_IN_WORDS and previous_inbound is not None and contact.opted_in_at is None:
         contact.opted_in_at = now
         contact.opted_out_at = None
-        replies_out.append(Reply(contact.id, opt_in_reply()))
+        replies_out.append(Reply(contact.id, opt_in_reply(language)))
     elif is_new or (previous_inbound and now - previous_inbound > timedelta(days=30)):
         config = get_settings_row(db)
-        if config.auto_reply and (config.welcome_text or "").strip():
-            replies_out.append(Reply(contact.id, config.welcome_text.strip()))
+        welcome = welcome_for(config, language)
+        if config.auto_reply and welcome:
+            replies_out.append(Reply(contact.id, welcome))
     db.commit()
     log.info("Mensaje de %s por %s%s", contact.phone or contact.username or contact.external_id,
              CHANNEL_ES.get(channel, channel), f" (vinculado a {contact.email})" if contact.email else "")
@@ -263,7 +320,7 @@ def send(db: Session, contact: ChatContact, *, text: str = "", template_name: st
     template = bool(template_name)
     if not automatic:
         check_send(contact, now, template=template)
-    elif contact.opted_out_at is not None and text != OPT_OUT_REPLY:
+    elif contact.opted_out_at is not None and text not in OPT_OUT_REPLIES.values():
         raise SendRefused("Pidió no recibir más mensajes por este canal.")
     shown = f"[Plantilla «{template_name}» ({template_language})]" if template else text
     message = ChatMessage(chat_contact_id=contact.id, direction="out", text=shown[:4000], status="sent",

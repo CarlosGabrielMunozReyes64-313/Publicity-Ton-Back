@@ -49,10 +49,13 @@ def find_ref(text: str | None) -> tuple[int, str] | None:
     return None
 
 
-def whatsapp_link(code: str | None = None) -> str | None:
+def whatsapp_link(code: str | None = None, language: str = "es") -> str | None:
     if not settings.whatsapp_number:
         return None
-    text = f"Hola {settings.brand_name}, quiero saber más" + (f" (código {code})" if code else "")
+    if language == "en":
+        text = f"Hi {settings.brand_name}, I'd like to know more" + (f" (code {code})" if code else "")
+    else:
+        text = f"Hola {settings.brand_name}, quiero saber más" + (f" (código {code})" if code else "")
     return f"https://wa.me/{settings.whatsapp_number}?text={quote(text)}"
 
 
@@ -62,8 +65,8 @@ def telegram_link(code: str | None = None) -> str | None:
     return f"https://t.me/{settings.telegram_bot_username}" + (f"?start={code}" if code else "")
 
 
-def chat_links(enrollment_id: int) -> list[tuple[str, str]]:
+def chat_links(enrollment_id: int, language: str = "es") -> list[tuple[str, str]]:
     """[(«WhatsApp», url), («Telegram», url)] con lo que esté configurado."""
     code = make_ref(enrollment_id)
-    links = [("WhatsApp", whatsapp_link(code)), ("Telegram", telegram_link(code))]
+    links = [("WhatsApp", whatsapp_link(code, language)), ("Telegram", telegram_link(code))]
     return [(label, url) for label, url in links if url]

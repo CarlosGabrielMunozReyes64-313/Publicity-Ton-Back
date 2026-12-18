@@ -29,6 +29,7 @@ public_router = APIRouter(prefix="/api/chat", tags=["chats (webhooks)"])
 class ChatSettingsIn(BaseModel):
     auto_reply: bool = True
     welcome_text: str = Field(default="", max_length=2000)
+    welcome_text_en: str | None = Field(default=None, max_length=2000)  # None = no cambiarla
 
 
 class ChatSendIn(BaseModel):
@@ -47,6 +48,7 @@ class ChatContactOut(BaseModel):
     email: str | None
     enrollment_id: int | None
     linked_by: str | None
+    language: str | None = None
     opted_in_at: datetime | None
     opted_out_at: datetime | None
     last_inbound_at: datetime | None
@@ -77,7 +79,7 @@ def _contact_out(contact: ChatContact, now: datetime, last_text: str | None = No
     return ChatContactOut(
         id=contact.id, channel=contact.channel, external_id=contact.external_id, phone=contact.phone, name=contact.name,
         username=contact.username, email=contact.email, enrollment_id=contact.enrollment_id, linked_by=contact.linked_by,
-        opted_in_at=contact.opted_in_at, opted_out_at=contact.opted_out_at, last_inbound_at=contact.last_inbound_at,
+        language=contact.language, opted_in_at=contact.opted_in_at, opted_out_at=contact.opted_out_at, last_inbound_at=contact.last_inbound_at,
         last_outbound_at=contact.last_outbound_at, unread=contact.unread or 0, window_open=service.window_open(contact, now),
         can_write=can_write, last_text=last_text, created_at=contact.created_at,
     )
@@ -105,6 +107,7 @@ def chat_status(db: Session = Depends(get_db)) -> dict:
             "verify_token": bool(settings.whatsapp_verify_token),
             "webhook_url": _webhook_url("/api/chat/whatsapp/webhook"),
             "sample_link": codes.whatsapp_link("PZ-EJEMPLO"),
+            "sample_link_en": codes.whatsapp_link("PZ-EJEMPLO", "en"),
             "contacts": counts.get(ChatChannel.WHATSAPP, 0),
         },
         "telegram": {
@@ -115,7 +118,8 @@ def chat_status(db: Session = Depends(get_db)) -> dict:
             "sample_link": codes.telegram_link("PZ-EJEMPLO"),
             "contacts": counts.get(ChatChannel.TELEGRAM, 0),
         },
-        "settings": {"auto_reply": config.auto_reply, "welcome_text": config.welcome_text},
+        "settings": {"auto_reply": config.auto_reply, "welcome_text": config.welcome_text,
+                     "welcome_text_en": config.welcome_text_en or ""},
         "unread": unread,
         "legal_hours_now": service.legal_hours(now),
         "timezone": settings.chat_timezone,
@@ -127,8 +131,10 @@ def update_settings(payload: ChatSettingsIn, db: Session = Depends(get_db)) -> d
     config = service.get_settings_row(db)
     config.auto_reply = payload.auto_reply
     config.welcome_text = payload.welcome_text.strip()
+    if payload.welcome_text_en is not None:
+        config.welcome_text_en = payload.welcome_text_en.strip()
     db.commit()
-    return {"auto_reply": config.auto_reply, "welcome_text": config.welcome_text}
+    return {"auto_reply": config.auto_reply, "welcome_text": config.welcome_text, "welcome_text_en": config.welcome_text_en or ""}
 
 
 @router.get("/contacts")
@@ -307,6 +313,7 @@ async def telegram_webhook(request: Request, background: BackgroundTasks,
     pending = service.handle_inbound(
         db, channel=ChatChannel.TELEGRAM, external_id=str(chat["id"]), text=text,
         message_id=f"{chat['id']}:{message.get('message_id')}", name=name, username=sender.get("username"), phone=phone,
+        language_hint=sender.get("language_code"),
     )
     background.add_task(service.send_replies, pending)
     return {"ok": True}

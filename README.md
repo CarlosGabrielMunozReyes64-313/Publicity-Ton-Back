@@ -186,6 +186,12 @@ lleva a otro paso o termina la ruta, y cada paso puede decir «si no hace clic e
 - **Botón con enlace**: un botón puede llevar a una página o calendario propio (`url`). Abrir el
   enlace muestra «Te llevamos a …» (los antivirus no cuentan como clic); al pulsar «Continuar» se
   registra el clic, se aplica su rama y se redirige con `?ref=<código>&utm_source=email&utm_medium=correo&utm_campaign=ruta-<id>`.
+- **Idioma de la ruta** (`language`: `es` o `en`): lo que añade el sistema sale en ese idioma. Eso
+  incluye el pie y el enlace de baja (`&lang=en`), la página de baja y las de los botones, el mensaje ya
+  escrito de WhatsApp, `{{pais}}` y `{{sector}}`. En los chats que vienen de esa ruta también salen en
+  ese idioma la bienvenida (`welcome_text_en`), «YES» y «STOP». Si alguien escribe sin código, el
+  idioma se adivina: en Telegram por el idioma de la app y en WhatsApp por el texto. El texto de los
+  pasos lo escribe cada ruta en su idioma.
 - **Hostinger**: SMTP `smtp.hostinger.com:465` (SSL) e IMAP `imap.hostinger.com:993` con la misma
   contraseña del buzón; el plan Business Starter permite 1.000 envíos diarios por buzón.
 - **Validación MX**: antes del primer correo se comprueba que el dominio recibe correo (`MAIL_VERIFY_MX`).

@@ -349,9 +349,47 @@ def unsubscribe_link(
     )
 
 
-def _page(title: str, body: str, *, status_code: int = 200) -> HTMLResponse:
+UNSUB_TEXTS: dict[str, dict[str, str]] = {
+    "es": {
+        "title": "Dejar de recibir publicidad",
+        "intro": "Vas a excluir <strong>{email}</strong> de nuestros correos publicitarios.",
+        "reason": "Motivo (opcional)",
+        "no_say": "Prefiero no decirlo",
+        "NO_INTERESA": "No me interesa",
+        "CORREO_INCORRECTO": "No soy el destinatario correcto",
+        "SPAM": "Lo considero spam",
+        "OTRO": "Otro",
+        "submit": "Confirmar la baja",
+        "transactional": "Seguirás recibiendo, si aplica, mensajes transaccionales sobre servicios que tengas activos.",
+        "done_title": "Listo, no recibirás más publicidad",
+        "done": "<strong>{email}</strong> quedó en nuestra lista de exclusión.",
+        "close": "Puedes cerrar esta página.",
+    },
+    "en": {
+        "title": "Unsubscribe from marketing emails",
+        "intro": "You're about to remove <strong>{email}</strong> from our marketing emails.",
+        "reason": "Reason (optional)",
+        "no_say": "I'd rather not say",
+        "NO_INTERESA": "I'm not interested",
+        "CORREO_INCORRECTO": "I'm not the right person",
+        "SPAM": "I consider it spam",
+        "OTRO": "Other",
+        "submit": "Confirm unsubscribe",
+        "transactional": "If applicable, you'll still receive transactional messages about services you have active.",
+        "done_title": "Done, you won't receive more marketing emails",
+        "done": "<strong>{email}</strong> has been added to our exclusion list.",
+        "close": "You can close this page.",
+    },
+}
+
+
+def _lang(value: str | None) -> str:
+    return "en" if (value or "").strip().lower().startswith("en") else "es"
+
+
+def _page(title: str, body: str, *, status_code: int = 200, language: str = "es") -> HTMLResponse:
     document = f"""<!DOCTYPE html>
-<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="{_lang(language)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>{html.escape(title)}</title>
 <style>
 body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3f5f9;color:#1d2433;
@@ -382,26 +420,31 @@ def _unsubscribe_target(token: str) -> tuple[str, str | None]:
 
 
 @router.get("/unsubscribe", response_class=HTMLResponse, include_in_schema=False)
-def unsubscribe_page(token: str = Query(..., max_length=2048)) -> HTMLResponse:
+def unsubscribe_page(token: str = Query(..., max_length=2048), lang: str | None = Query(None, max_length=8)) -> HTMLResponse:
     email, _campaign = _unsubscribe_target(token)
+    language = _lang(lang)
+    t = UNSUB_TEXTS[language]
     safe = html.escape(email)
+    action = f"?token={quote(token)}" + ("&lang=en" if language == "en" else "")
+    options = "".join(
+        f'<option value="{code}">{t[code]}</option>' for code in ("NO_INTERESA", "CORREO_INCORRECTO", "SPAM", "OTRO")
+    )
     return _page(
-        "Dejar de recibir publicidad",
-        f"<p>Vas a excluir <strong>{safe}</strong> de nuestros correos publicitarios.</p>"
-        f'<form method="post" action="?token={html.escape(quote(token))}">'
-        '<label for="r">Motivo (opcional)</label><br>'
-        '<select id="r" name="decline_reason"><option value="">Prefiero no decirlo</option>'
-        '<option value="NO_INTERESA">No me interesa</option>'
-        '<option value="CORREO_INCORRECTO">No soy el destinatario correcto</option>'
-        '<option value="SPAM">Lo considero spam</option><option value="OTRO">Otro</option></select><br>'
-        '<button type="submit">Confirmar la baja</button></form>'
-        "<p><small>Seguirás recibiendo, si aplica, mensajes transaccionales sobre servicios que tengas activos.</small></p>",
+        t["title"],
+        f"<p>{t['intro'].format(email=safe)}</p>"
+        f'<form method="post" action="{html.escape(action)}">'
+        f'<label for="r">{t["reason"]}</label><br>'
+        f'<select id="r" name="decline_reason"><option value="">{t["no_say"]}</option>{options}</select><br>'
+        f'<button type="submit">{t["submit"]}</button></form>'
+        f"<p><small>{t['transactional']}</small></p>",
+        language=language,
     )
 
 
 @router.post("/unsubscribe", response_class=HTMLResponse, include_in_schema=False)
 def unsubscribe_confirm(
     token: str = Query(..., max_length=2048),
+    lang: str | None = Query(None, max_length=8),
     decline_reason: str | None = Form(None),
     db: Session = Depends(get_db),
     odb: Session = Depends(get_optout_db),
@@ -431,8 +474,10 @@ def unsubscribe_confirm(
         on_unsubscribe(email)  # detiene su ruta de envío al instante
     except Exception:  # noqa: BLE001 - la baja ya quedó registrada; el motor lo revisa antes de enviar
         log.exception("No se pudo detener la ruta de envío de %s", email)
+    language = _lang(lang)
+    t = UNSUB_TEXTS[language]
     return _page(
-        "Listo, no recibirás más publicidad",
-        f"<p><strong>{html.escape(email)}</strong> quedó en nuestra lista de exclusión.</p>"
-        "<p><small>Puedes cerrar esta página.</small></p>",
+        t["done_title"],
+        f"<p>{t['done'].format(email=html.escape(email))}</p><p><small>{t['close']}</small></p>",
+        language=language,
     )

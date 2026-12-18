@@ -28,6 +28,15 @@ def default_welcome() -> str:
     )
 
 
+def default_welcome_en() -> str:
+    brand = settings.brand_name
+    return (
+        f"Hi! Thanks for reaching out to {brand}. We got your message and someone from our team will reply "
+        f"here shortly.\n\nWould you like us to keep sending you {brand} updates here? Reply YES. "
+        "If you don't want more messages, reply STOP."
+    )
+
+
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -46,6 +55,7 @@ class ChatSettings(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     auto_reply: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     welcome_text: Mapped[str] = mapped_column(Text, default=default_welcome, nullable=False)
+    welcome_text_en: Mapped[str | None] = mapped_column(Text, default=default_welcome_en, nullable=True)  # rutas en inglés
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
 
 
@@ -65,6 +75,7 @@ class ChatContact(Base):
     email: Mapped[str | None] = mapped_column(String(254), nullable=True)
     ref_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
     linked_by: Mapped[str | None] = mapped_column(String(16), nullable=True)  # code | phone
+    language: Mapped[str | None] = mapped_column(String(5), nullable=True)  # es | en: el de su ruta o el que se detecta
     opted_in_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)  # aceptó más mensajes
     opted_out_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)  # pidió la baja
     last_inbound_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
